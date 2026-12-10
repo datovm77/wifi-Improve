@@ -59,6 +59,15 @@ After a reconnect, the chip only reports which **key slot** it used, the locatio
 
 RC1.2.8 also skips transmit-ring scans for idle devices. If a device has data to send, the scheduler reuses the transmit permission it just checked under the same lock. The driver still checks ownership when submitting and reclaiming each frame. With hybrid encryption enabled in both modes, switching from per-frame to adaptive checks reduced lock-wait time **from 13.02 to 8.89 seconds/GB**. Across six equally timed workloads, estimated wireless CPU time **fell from 50.72 to 44.73 seconds/GB, a reduction of 11.8%**.
 
+## Convert the 666.2 firmware
+
+Run these two commands from the repository root. The [converter](tools/convert_firmware.py) uses only the Python 3 standard library, preserves the terminators in all eight initialization tables and verifies the input and output SHA-256 digests. It writes both files to `out/brcm/gateway666/`.
+
+```sh
+curl -fLO https://sources.openwrt.org/broadcom-wl-5.100.138.tar.bz2
+python3 tools/convert_firmware.py broadcom-wl-5.100.138.tar.bz2 out
+```
+
 ## Build RC1.2.8
 
 The source targets BCM43224 on Debian amd64 kernel `6.12.115+deb13.1-amd64`. On a Linux host with matching kernel headers and build tools, run this command from the repository root:
