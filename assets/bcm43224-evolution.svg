@@ -1,0 +1,93 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="1170" viewBox="0 0 920 1170" role="img" aria-labelledby="title desc" lang="zh-CN">
+  <title id="title">BCM43224 无线驱动的七个阶段</title>
+  <desc id="desc">从只能在 2.4 GHz 开热点，到 5 GHz、40 MHz、帧聚合、发送回报修复、混合加密及自适应检查。RC1.2.8 单向上传 135.01、下载 138.05 Mbps，双向满载回声 P99 为 9.93 ms。</desc>
+  <defs>
+    <pattern id="grid" width="18" height="18" patternUnits="userSpaceOnUse">
+      <circle cx="1" cy="1" r="1" fill="#b9c7c6"/>
+    </pattern>
+    <style>
+      text {font-family:"Microsoft YaHei","PingFang SC","Noto Sans CJK SC",sans-serif; fill:#172f36}
+      .heading {font-size:24px;font-weight:700}
+      .detail {font-size:17px}
+      .unit {font-size:16px;fill:#425b60}
+      .mono {font-family:Consolas,"SFMono-Regular",monospace;font-weight:700}
+      .number {font-size:33px;fill:#124d98}
+      .blue {stroke:#1759a3;stroke-width:3;stroke-linecap:round;stroke-linejoin:round;fill:none}
+      .amber {stroke:#a13b15;stroke-width:3;stroke-linecap:round;stroke-linejoin:round;fill:none}
+      .paper {fill:#fbf8ec}
+      .light {fill:#fffdf2}
+    </style>
+    <g id="via"><circle r="8" fill="#fbf8ec" stroke="#1a5558" stroke-width="3"/><circle r="3" fill="#1a5558"/></g>
+  </defs>
+  <rect width="920" height="1170" rx="16" class="paper"/>
+  <path d="M0 0H920V164H0Z" fill="#123d42"/>
+  <path d="M600 0H920V164H600Z" fill="url(#grid)" opacity=".27"/>
+  <!-- Three copper traces terminate at the radio antenna. -->
+  <g stroke="#8bcdb4" stroke-width="3" fill="none" stroke-linecap="round">
+    <path d="M626 163V125l31-31h50l20-20h49m-129 89v-31l25-25h45l19-19h40m-108 75v-24l18-18h43l18-18h29"/>
+    <circle cx="781" cy="74" r="4"/><circle cx="781" cy="88" r="4"/><circle cx="781" cy="103" r="4"/>
+    <path d="M806 49q35 38 0 76m13-88q47 50 0 100m13-112q59 62 0 124"/>
+  </g>
+  <text x="40" y="41" class="mono" font-size="20" fill="#d6eadd" style="fill:#b6dfcc">wifi-Improve / brcmsmac</text>
+  <text x="38" y="106" class="light" font-size="53" font-weight="700">BCM43224 驱动演进</text>
+  <text x="41" y="143" class="light" font-size="20">从 2.4 GHz 热点到 5 GHz 自适应收发</text>
+  <path d="M38 203V913l15 16v43" fill="none" stroke="#1a5558" stroke-width="3"/>
+  <g stroke="#cbd1c3" stroke-width="1">
+    <path d="M73 278H883m-810 118H883m-810 118H883m-810 118H883m-810 118H883m-810 118H883"/>
+  </g>
+
+  <g transform="translate(0 201)">
+    <use href="#via" x="38"/><text x="72" y="8" class="heading">原版 · 2.4 GHz</text>
+    <text x="72" y="40" class="detail">5 GHz 热点已启动，电脑却搜不到。</text>
+    <g class="amber" transform="translate(454 4)"><path d="M0 28h17l7-20 8 32 8-12h13m10 0h13m11 0h13" stroke-dasharray="none"/><path d="m83-4 13 13m0-13L83 9"/></g>
+    <text x="617" y="14" class="mono number">35.09–64.88</text>
+    <text x="618" y="44" class="unit">Mbps · 电脑下载，四轮</text>
+  </g>
+  <g transform="translate(0 319)">
+    <use href="#via" x="38"/><text x="72" y="8" class="heading">5 GHz 信标修复</text>
+    <text x="72" y="39" class="detail">补上初始化表终止项，修正 Beacon 类型。</text>
+    <g class="blue" transform="translate(450 -2)"><path d="M0 30h14V8h8v22h24V8h8v22h24V8h8v22h18"/></g>
+    <text x="617" y="14" class="mono number">≈ 86 Mbps</text>
+    <text x="618" y="44" class="unit">20 MHz · 三次下载 64 MiB</text>
+  </g>
+  <g transform="translate(0 437)">
+    <use href="#via" x="38"/><text x="72" y="8" class="heading">信道拓宽到 40 MHz</text>
+    <text x="72" y="39" class="detail">射频配置与信标通告采用相同带宽。</text>
+    <g class="blue" transform="translate(450 -5)"><path d="M0 40h105M7 36l10-21h29l11 21m-5 0 11-21h28l10 21"/><path d="M7 6V0h94v6"/></g>
+    <text x="617" y="14" class="mono number">11.5 Mbps</text>
+    <text x="618" y="44" class="unit">首次文件下载 · 协商 270 Mbps</text>
+  </g>
+  <g transform="translate(0 555)">
+    <use href="#via" x="38"/><text x="72" y="8" class="heading">多个数据帧一起发</text>
+    <text x="72" y="39" class="detail">A-MPDU 从 4 帧扩到 16 帧，按位确认。</text>
+    <g transform="translate(450 2)" class="blue"><rect x="0" y="0" width="104" height="28" rx="4"/><path d="M26 0v28M52 0v28M78 0v28m-65 8v5m26-5v5m26-5v5m26-5v5"/></g>
+    <text x="617" y="14" class="mono number">164.87 Mbps</text>
+    <text x="618" y="44" class="unit">短保护间隔实验 · 60 秒下载</text>
+  </g>
+  <g transform="translate(0 673)">
+    <use href="#via" x="38"/><text x="72" y="8" class="heading">RC1.1 · 补齐发送回报</text>
+    <text x="72" y="39" class="detail">聚合会话关闭后，逐帧核对发送结果。</text>
+    <g class="blue" transform="translate(450 2)"><path d="M1 3h82l16 13-16 14H22m8-7-9 7 9 7"/><path d="m48 13 5 5 10-10"/></g>
+    <text x="617" y="14" class="mono number">139.81 Mbps</text>
+    <text x="618" y="44" class="unit">日用版电脑下载 · 上传 127.90</text>
+  </g>
+  <g transform="translate(0 791)">
+    <use href="#via" x="38"/><text x="72" y="8" class="heading">RC1.2.2 → RC1.2.5</text>
+    <text x="72" y="39" class="detail">网卡和 CPU 分工加密，重连后复用密钥槽。</text>
+    <g class="blue" transform="translate(452 0)"><path d="M0 20h23l15-15h58m-73 15 15 15h58"/><circle cx="101" cy="5" r="4"/><rect x="97" y="31" width="8" height="8"/></g>
+    <text x="617" y="14" class="mono number">55 <tspan class="heading">次重连</tspan></text>
+    <text x="618" y="44" class="unit">每次都观测到硬件解密</text>
+  </g>
+  <path d="M53 868v54" fill="none" stroke="#1a5558" stroke-width="3"/>
+  <rect x="22" y="900" width="876" height="248" rx="12" fill="#154a72"/>
+  <circle cx="53" cy="931" r="9" fill="#a6e3b8"/>
+  <text x="78" y="940" class="light" font-size="28" font-weight="700">RC1.2.8 · 按负载切换收发检查方式</text>
+  <text x="78" y="978" class="light detail">轻载逐帧处理，中载和满载上传按批处理，满载下载切回逐帧。</text>
+  <path d="M54 1004h812m-532 20v95m254-95v95" fill="none" stroke="#7498ad" stroke-width="1"/>
+  <g class="light mono" font-size="48" style="fill:#c4f0bf">
+    <text x="56" y="1072" style="fill:inherit">138.05</text>
+    <text x="363" y="1072" style="fill:inherit">135.01</text>
+    <text x="620" y="1072" style="fill:inherit">9.93</text>
+  </g>
+  <g font-size="18"><text x="57" y="1108" class="light">Mbps · 单向下载</text><text x="364" y="1108" class="light">Mbps · 单向上传</text><text x="621" y="1108" class="light">ms · 双向满载回声 P99</text></g>
+</svg>

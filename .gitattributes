@@ -1,0 +1,5 @@
+driver/** -text
+*.md text eol=lf
+*.svg text eol=lf
+*.csv text eol=lf
+*.txt text eol=lf

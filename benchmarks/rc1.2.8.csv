@@ -1,0 +1,13 @@
+workload,mode,upload_Mbps,download_Mbps,wifi_CPU_s_per_GB,echo_p95_ms,echo_p99_ms,echo_max_ms
+30_mbps_upload,per_frame,30.00,0.00,80.25,29.16,75.16,119.94
+30_mbps_upload,adaptive,30.00,0.00,68.26,2.46,3.09,6.11
+30_mbps_download,per_frame,0.00,30.00,66.91,2.90,3.78,15.54
+30_mbps_download,adaptive,0.00,30.00,57.63,2.79,3.81,15.71
+saturated_upload,per_frame,134.44,0.00,55.05,5.02,6.30,16.04
+saturated_upload,adaptive,135.01,0.00,46.42,4.93,5.93,12.38
+saturated_download,per_frame,0.00,136.72,48.67,5.41,6.41,15.76
+saturated_download,adaptive,0.00,138.05,45.94,5.38,6.24,8.90
+bidirectional,per_frame,72.19,100.77,44.32,8.34,9.96,31.19
+bidirectional,adaptive,72.50,102.40,38.62,8.29,9.93,37.73
+changing_load,per_frame,64.01,70.79,46.51,9.51,28.74,52.28
+changing_load,adaptive,63.90,72.96,41.66,9.38,14.47,123.14
