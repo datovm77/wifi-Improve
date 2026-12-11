@@ -4,47 +4,7 @@
  * AES uses the normal-basis nested inversion described by Mike Hamburg,
  * "Accelerating AES with Vector Permute Instructions", CHES 2009.
  */
-/* SPDX-License-Identifier: GPL-2.0-or-later */
-#ifndef CCMP_SSSE3_H
-#define CCMP_SSSE3_H
-
-#ifdef __KERNEL__
-#include <linux/types.h>
-#else
-#include <stddef.h>
-#include <stdint.h>
-typedef uint8_t u8;
-#endif
-
-/* Immutable after setkey. Explicitly erase the object when retiring the key. */
-struct ccmp_ssse3_key {
-	u8 round[11][16] __attribute__((__aligned__(16)));
-	u8 last_raw[16];
-	unsigned int ctr_delta[256];
-};
-
-/*
- * The caller must own the XMM state and have checked x86-64 SSSE3. Bind a
- * single key lifetime and unique transmit nonce to mac80211's existing PN
- * logic. AAD is supplied without the two-byte length encoding (0 to 30
- * bytes). The 13-byte nonce excludes CCM's flags and counter. Tag is eight
- * bytes, separate from the payload, and may immediately follow it.
- */
-void ccmp_ssse3_setkey(struct ccmp_ssse3_key *key, const u8 raw[16]);
-int ccmp_ssse3_encrypt(const struct ccmp_ssse3_key *key, const u8 nonce[13],
-		       const u8 *aad, size_t alen, u8 *data, size_t len, u8 tag[8]);
-
-/*
- * Payload must be a private, linear, writable buffer owned exclusively by
- * the caller until this returns. Only return 0 authenticates it. A failed
- * tag check returns -EBADMSG after zeroing the entire payload; the caller
- * must discard it. Public length errors return -EINVAL before any writes.
- */
-int ccmp_ssse3_decrypt(const struct ccmp_ssse3_key *key, const u8 nonce[13],
-		       const u8 *aad, size_t alen, u8 *data, size_t len,
-		       const u8 tag[8]);
-
-#endif
+#include "ccmp_ssse3.h"
 
 
 #ifdef __KERNEL__
@@ -188,31 +148,24 @@ static inline struct inverse_parts inverse(bytes16 state)
 	return parts;
 }
 
+/* Apply the folded round key after the linear mix, in the output basis. */
 static inline bytes16 middle_round(bytes16 state, bytes16 roundkey,
 				   bytes16 next, bytes16 prev)
 {
 	struct inverse_parts p = inverse(state);
-	bytes16 a = shuffle(sub_0, p.x) ^ shuffle(sub_1, p.y) ^ roundkey;
+	bytes16 a = shuffle(sub_0, p.x) ^ shuffle(sub_1, p.y);
 	bytes16 twice = shuffle(sub_double_0, p.x) ^ shuffle(sub_double_1, p.y);
 	bytes16 sum = twice ^ shuffle(a, next);
 
-	return sum ^ shuffle(sum, next) ^ shuffle(a, prev);
+	return sum ^ shuffle(sum, next) ^ shuffle(a, prev) ^ roundkey;
 }
 
-static inline bytes16 last_round(bytes16 state, bytes16 roundkey)
+static inline bytes16 last_round(bytes16 state, bytes16 roundkey, bool raw)
 {
 	const bytes16 shift = {0, 9, 2, 11, 4, 13, 6, 15, 8, 1, 10, 3, 12, 5, 14, 7};
 	struct inverse_parts p = inverse(state);
-	bytes16 sub = shuffle(sub_0, p.x) ^ shuffle(sub_1, p.y);
-
-	return shuffle(sub, shift) ^ roundkey;
-}
-
-static inline bytes16 last_round_raw(bytes16 state, bytes16 roundkey)
-{
-	const bytes16 shift = {0, 9, 2, 11, 4, 13, 6, 15, 8, 1, 10, 3, 12, 5, 14, 7};
-	struct inverse_parts p = inverse(state);
-	bytes16 sub = shuffle(sub_raw_0, p.x) ^ shuffle(sub_raw_1, p.y);
+	bytes16 sub = shuffle(raw ? sub_raw_0 : sub_0, p.x) ^
+		      shuffle(raw ? sub_raw_1 : sub_1, p.y);
 
 	return shuffle(sub, shift) ^ roundkey;
 }
@@ -223,8 +176,7 @@ static inline bytes16 aes_remaining(const struct ccmp_ssse3_key *key, bytes16 st
 	for (unsigned int r = first; r < 10; r++)
 		state = middle_round(state, load16(key->round[r]),
 				     column_next[r & 3], column_prev[r & 3]);
-	return raw ? last_round_raw(state, load16(key->last_raw)) :
-		     last_round(state, load16(key->round[10]));
+	return last_round(state, raw ? load16(key->last_raw) : load16(key->round[10]), raw);
 }
 
 static inline bytes16 aes(const struct ccmp_ssse3_key *key, bytes16 input)
@@ -240,13 +192,13 @@ struct aes_pair {
 /* Interleave two independent AES operations for one packet. */
 static inline __attribute__((__always_inline__))
 struct aes_pair pair(const struct ccmp_ssse3_key *key, bytes16 auth, bytes16 ctr,
-		     unsigned int first, bool raw_ctr)
+		     bool raw_ctr)
 {
 	bytes16 rk;
 	struct aes_pair out;
 
 #pragma GCC unroll 4
-	for (unsigned int r = first; r < 10; r++) {
+	for (unsigned int r = 2; r < 10; r++) {
 		bytes16 next = column_next[r & 3], prev = column_prev[r & 3];
 
 		rk = load16(key->round[r]);
@@ -254,9 +206,8 @@ struct aes_pair pair(const struct ccmp_ssse3_key *key, bytes16 auth, bytes16 ctr
 		ctr = middle_round(ctr, rk, next, prev);
 	}
 	rk = load16(key->round[10]);
-	out.auth = last_round(auth, rk);
-	out.stream = raw_ctr ? last_round_raw(ctr, load16(key->last_raw)) :
-				 last_round(ctr, rk);
+	out.auth = last_round(auth, rk, false);
+	out.stream = last_round(ctr, raw_ctr ? load16(key->last_raw) : rk, raw_ctr);
 	return out;
 }
 
@@ -312,17 +263,11 @@ void ccmp_ssse3_setkey(struct ccmp_ssse3_key *key, const u8 raw[16])
 		folded = tower(rk ^ affine);
 		if (r != 10) {
 			bytes16 unshift;
-			bytes16 next = column_next[phase];
-			bytes16 rotated;
 
 			for (unsigned int c = 0; c < 4; c++)
 				for (unsigned int row = 0; row < 4; row++)
 					unshift[4 * c + row] = 4 * ((c - phase * row) & 3) + row;
 			folded = shuffle(folded, unshift);
-			/* The three non-origin rotations sum to their own inverse. */
-			rotated = shuffle(folded, next);
-			folded = rotated ^ shuffle(rotated, next) ^
-				 shuffle(folded, column_prev[phase]);
 		}
 		store16(key->round[r], folded);
 		rc = (rc << 1) ^ (0x1b & -(rc >> 7));
@@ -375,7 +320,7 @@ static inline bytes16 tail_mask(size_t n)
 
 static inline struct aes_pair start(const struct ccmp_ssse3_key *key,
 				    const u8 nonce[13], size_t alen,
-				    unsigned int len, bytes16 *base)
+				    unsigned int len, bytes16 *base, bytes16 *origin)
 {
 	u8 prefix[16] = {1};
 	bytes16 b0;
@@ -383,23 +328,41 @@ static inline struct aes_pair start(const struct ccmp_ssse3_key *key,
 	memcpy(prefix + 1, nonce, 13);
 	*base = load16(prefix);
 	b0 = *base ^ (bytes16){alen ? 0x58 : 0x18};
-	return pair(key, tower(numbered(b0, len)) ^ load16(key->round[0]),
-		    tower(*base) ^ load16(key->round[0]), 1, false);
+	/* CTR0 supplies the tag mask. Its first round is also the origin for
+	 * payload counters 1..255. Keep it local to this nonce and key. */
+	*origin = middle_round(tower(*base) ^ load16(key->round[0]),
+			       load16(key->round[1]), column_next[1], column_prev[1]);
+	b0 = middle_round(tower(numbered(b0, len)) ^ load16(key->round[0]),
+			  load16(key->round[1]), column_next[1], column_prev[1]);
+	return pair(key, b0, *origin, false);
 }
 
 static __attribute__((__noinline__)) bytes16
 aad_mac(const struct ccmp_ssse3_key *key, bytes16 auth, const u8 *aad, size_t alen)
 {
-	u8 head[16] = {0, alen};
-	size_t first = alen < 14 ? alen : 14;
+	/* A 22- or 24-byte WLAN header fits in two overlapping loads.
+	 * Neither read crosses the AAD. The length is public. */
+	bytes16 first, second = {};
 
-	if (alen) {
-		memcpy(head + 2, aad, first);
-		auth = aes(key, auth ^ tower(load16(head)));
-		if (alen > first)
-			auth = aes(key, auth ^ tower(partial(aad + first, alen - first)));
+	if (!alen)
+		return auth;
+	if (alen == 22 || alen == 24) {
+		const bytes16 head = {128, 128, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13};
+		const bytes16 tail8 = {8, 9, 10, 11, 12, 13, 14, 15, 128, 128, 128, 128, 128, 128, 128, 128};
+		const bytes16 tail10 = {6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 128, 128, 128, 128, 128, 128};
+
+		first = shuffle(load16(aad), head) | (bytes16){0, alen};
+		second = shuffle(load16(aad + alen - 16), alen == 22 ? tail8 : tail10);
+	} else {
+		u8 head[16] = {0, alen};
+
+		memcpy(head + 2, aad, alen < 14 ? alen : 14);
+		first = load16(head);
+		if (alen > 14)
+			second = partial(aad + 14, alen - 14);
 	}
-	return auth;
+	auth = aes(key, auth ^ tower(first));
+	return alen > 14 ? aes(key, auth ^ tower(second)) : auth;
 }
 
 static inline unsigned long long tag_value(bytes16 auth, bytes16 tag_mask)
@@ -435,7 +398,7 @@ struct aes_pair payload_pair(const struct ccmp_ssse3_key *key, bytes16 next_auth
 
 	if (!low)
 		*origin = ctr_origin(key, base, counter);
-	return pair(key, auth, ctr_after_first(key, *origin, low), 2, true);
+	return pair(key, auth, ctr_after_first(key, *origin, low), true);
 }
 
 int ccmp_ssse3_encrypt(const struct ccmp_ssse3_key *key, const u8 nonce[13],
@@ -448,10 +411,9 @@ int ccmp_ssse3_encrypt(const struct ccmp_ssse3_key *key, const u8 nonce[13],
 
 	if (alen > 30 || len > 65535)
 		return -EINVAL;
-	out = start(key, nonce, alen, len, &base);
+	out = start(key, nonce, alen, len, &base, &origin);
 	auth = aad_mac(key, out.auth, aad, alen);
 	tag_mask = out.stream;
-	origin = ctr_origin(key, base, 1);
 	while (len >= 16) {
 		bytes16 plain = load16(data);
 
@@ -486,11 +448,10 @@ int ccmp_ssse3_decrypt(const struct ccmp_ssse3_key *key, const u8 nonce[13],
 
 	if (alen > 30 || len > 65535)
 		return -EINVAL;
-	out = start(key, nonce, alen, len, &base);
+	out = start(key, nonce, alen, len, &base, &origin);
 	auth = aad_mac(key, out.auth, aad, alen);
 	tag_mask = out.stream;
 	if (left) {
-		origin = ctr_origin(key, base, 1);
 		stream = aes_remaining(key, ctr_after_first(key, origin, counter++), 2, true);
 		while (left > 16) {
 			bytes16 plain = load16(data) ^ stream;

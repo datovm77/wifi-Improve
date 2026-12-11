@@ -65,7 +65,7 @@ struct brcms_firmware {
 	u32 hdr_num_entries[MAX_FW_IMAGES];
 };
 
-/* At most four in-flight MPDUs per batch, four batches per BA lifetime.
+/* A batch can contain up to BRCMS_EXP_TX16_BATCH MPDUs.
  * pending[] owns only raw, never-DMA-submitted skbs. wl->lock guards all.
  */
 #define BRCMS_EXP_TX16_LIMIT 64
@@ -218,6 +218,9 @@ struct brcms_info {
 	struct delayed_work txs_raw_deadline;
 	u32 stream_cookie;
 	u8 stream_rr;
+	/* wl->lock: one past the highest slot ever assigned in this pool.
+	 * Holes and detached owners stay in range. Not a live station count. */
+	u8 stream_span;
 	bool stream_fault, stream_stopping, tearing_down;
 	bool sgi40_claim_consumed; /* never re-claim after BA STOP/STA remove */
 	bool stream_raw_be_blocked; /* wl->lock, hysteresis across live peers */

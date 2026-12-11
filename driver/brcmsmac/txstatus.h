@@ -349,23 +349,24 @@ int brcms_txs_native_control(struct brcms_c_info *wlc, unsigned int command,
 int brcms_txs_native_request_ba(struct brcms_c_info *wlc);
 
 /* All calls hold wl->lock (raw_free runs after joining all callers).
- * take/complete/sta additionally hold wiphy; take returns one stack delivery,
- * whose skb must be consumed exactly once before complete(token). Clear that
- * stack delivery before reuse. No skb access is needed by complete.
+ * The serialized consumer owns one delivery until its callback returns.
  * reserve/release never consume an skb; enqueue success transfers CPU ownership.
  * No helper grants DMA permission or changes ACK/status. Generation 0 in
  * pending means any generation; slot 0xffff means any report. */
 bool brcms_core_report_pending(const struct brcms_hardware *hw, u16 slot, u32 generation);
+int brcms_core_report_reserve_many(struct brcms_c_info *wlc,
+		const struct brcms_core_report_ref *ref, struct sk_buff *frames[],
+		unsigned int count, struct brcms_core_report_token *tokens);
 int brcms_core_report_reserve(struct brcms_c_info *wlc,
         const struct brcms_core_report_ref *ref, struct sk_buff *skb,
         struct brcms_core_report_token *token);
 int brcms_core_report_release(struct brcms_c_info *wlc, struct brcms_core_report_token *token);
+int brcms_core_report_enqueue_physical(struct brcms_c_info *wlc,
+		const struct brcms_core_report_token *token, struct sk_buff *skb,
+		const struct brcms_core_report_ref *ref);
 int brcms_core_report_enqueue(struct brcms_c_info *wlc,
         const struct brcms_core_report_token *token, struct sk_buff *skb);
-int brcms_core_report_take(struct brcms_c_info *wlc, struct brcms_core_report_delivery *delivery);
-int brcms_core_report_complete_batch(struct brcms_c_info *wlc, const struct brcms_core_report_token *token, bool release);
 void brcms_core_report_flush_released(struct brcms_c_info *wlc);
-int brcms_core_report_complete(struct brcms_c_info *wlc, const struct brcms_core_report_token *token);
 struct ieee80211_sta *brcms_core_report_sta(struct brcms_c_info *wlc,
         const struct brcms_core_report_ref *ref);
 
@@ -377,17 +378,26 @@ bool brcms_core_group_owned(const struct brcms_hardware *hw,
 bool brcms_core_report_owned(const struct brcms_hardware *hw,
         const struct brcms_core_report_token *token, const struct sk_buff *skb,
         const struct brcms_core_report_ref *ref, u8 state);
-bool brcms_core_report_retired(const struct brcms_hardware *hw,
-        const struct brcms_core_report_token *token);
+bool brcms_core_group_finished(const struct brcms_hardware *hw,
+		const struct brcms_core_report_ref *ref,
+		const struct brcms_dma_tx_completion *done);
 
 bool brcms_core_report_skb_owned(const struct brcms_hardware *hw, const struct sk_buff *skb);
 
 /* wl->lock, scalar event identities; RX enqueue consumes unique CPU input. */
 bool brcms_core_pending(const struct brcms_hardware *hw);
 void brcms_core_rx_enqueue(struct brcms_c_info *wlc, struct sk_buff *skb, u8 slot);
-/* wiphy plus wl->lock; next returns NONE/RX/TX or a retained fault. */
-int brcms_core_next(struct brcms_c_info *wlc, struct brcms_core_report_delivery *tx,
-                    struct brcms_core_rx_entry *rx);
-int brcms_core_rx_complete(struct brcms_c_info *wlc, u64 order, u32 vif_generation);
+/* Stack-local to one drain. After the callback only scalar receipts survive.
+ * No field can authorize skipping a ledger check on a later lock acquisition. */
+struct brcms_core_delivery {
+	struct brcms_core_report_delivery tx;
+	struct brcms_core_rx_entry rx;
+	u32 flags;
+	bool sta_live, receive, tx_released;
+};
+
+bool brcms_ps_report_returned(struct brcms_info *wl, u64 serial, bool live, u32 flags);
+int brcms_core_step(struct brcms_c_info *wlc, struct brcms_core_delivery *d,
+		    enum brcms_core_event previous, bool closing, bool more);
 
 #endif

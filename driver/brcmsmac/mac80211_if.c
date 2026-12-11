@@ -32,6 +32,7 @@
 #include "d11.h"
 #include "channel.h"
 #include "scb.h"
+#include "ampdu.h"
 #include "pub.h"
 #include "ucode_loader.h"
 #include "mac80211_if.h"
@@ -772,7 +773,10 @@ static void brcms_core_open_locked(struct brcms_info *wl);
 static void brcms_core_relay(struct work_struct *work);
 static bool brcms_pull_open(const struct brcms_info *wl);
 enum { WAKE_CORE = 1, WAKE_PULL = 2 };
-enum { PROD_DPC = 1, PROD_TX = 2 };
+/* CORE/PULL cover only a running wiphy callback. Relays already
+ * waiting on wiphy keep their place; new requests share the existing
+ * wake mask until the last active producer releases it. */
+enum { PROD_DPC = 1, PROD_TX = 2, PROD_CORE = 4, PROD_PULL = 8 };
 
 /* Keep callbacks separate. One relay waits for wiphy and forwards both
  * requests in arrival order. No station or frame is retained here. */
@@ -782,7 +786,7 @@ static void brcms_wake_request(struct brcms_info *wl, u8 which)
 	if (wl->wake_mask) {
 		wl->wake_mask |= which;
 		wl->wlc->cc.merged++;
-	} else if (!wl->wlc->cc.adaptive || wl->wlc->cc.scalar) {
+	} else if (!wl->wlc->cc.adaptive || (wl->wlc->cc.scalar && !wl->producers)) {
 		schedule_work(which == WAKE_CORE ? &wl->core_relay : &wl->pull_relay);
 	} else {
 		wl->wake_mask = wl->wake_first = which;
@@ -808,7 +812,6 @@ static void brcms_continuous_stop_owners(struct brcms_info *wl);
 static void brcms_ps_finish_empty(struct brcms_info *wl, struct brcms_exp_peer *p);
 static void brcms_ps_service(struct brcms_info *wl);
 static int brcms_ps_publish(struct brcms_info *wl, struct brcms_exp_peer *p);
-static void brcms_ps_report_complete(struct brcms_info *wl, u64 serial);
 static unsigned int brcms_ps_private_count(struct brcms_exp_peer *p);
 static bool brcms_ps_native_more(struct brcms_info *wl, struct brcms_exp_peer *p);
 static void brcms_core_work(struct wiphy *wiphy, struct wiphy_work *work);
@@ -1354,15 +1357,22 @@ static unsigned int stream_raw_be_pressure_off;
 module_param(stream_raw_be_pressure_on, uint, 0444);
 module_param(stream_raw_be_pressure_off, uint, 0444);
 
+static unsigned int brcms_peer_span(const struct brcms_info *wl)
+{
+	lockdep_assert_held(&wl->lock);
+	return min_t(unsigned int, wl->stream_span, BRCMS_STREAM_PEERS);
+}
+
 bool brcms_stream_raw_be_pressure(struct brcms_c_info *wlc)
 {
 	struct brcms_info *wl = wlc->wl;
 	bool high = false, above_low = false;
-	unsigned int i;
+	unsigned int i, slots;
 
 	if (!wl->experimental_tx4_enabled || !wl->stream_peers)
 		return false;
-	for (i = 0; i < BRCMS_STREAM_PEERS; i++) {
+	slots = brcms_peer_span(wl);
+	for (i = 0; i < slots; i++) {
 		struct brcms_exp_peer *p = &wl->stream_peers[i];
 		struct brcms_exp_tx4 *e = &p->tx;
 
@@ -1964,15 +1974,16 @@ void brcms_native_schedule(struct brcms_c_info *wlc)
 {
 	struct brcms_info *wl = wlc->wl;
 	const struct brcms_tx_runtime *r = wlc->hw->txs.runtime;
-	unsigned int i;
+	unsigned int i, slots;
 	bool pending = r && r->native_queued;
 	if (!brcms_txs_continuous_profile(wlc->hw))
 		return;
 	lockdep_assert_held(&wl->lock);
-	for (i = 0; wl->stream_peers && i < BRCMS_STREAM_PEERS; i++)
+	slots = brcms_peer_span(wl);
+	for (i = 0; wl->stream_peers && i < slots; i++)
 		wl->stream_peers[i].ps.waiting = false;
 	brcms_core_schedule(wlc);
-	for (i = 0; !pending && wl->stream_peers && i < BRCMS_STREAM_PEERS; i++) {
+	for (i = 0; !pending && wl->stream_peers && i < slots; i++) {
 		const struct brcms_exp_peer *p = &wl->stream_peers[i];
 		pending = p->used && !p->detached && !p->tx.quiescing &&
 			(p->ps.phase == 2 || p->cont_stop.state == BRCMS_CONT_DRAINING ||
@@ -2541,8 +2552,7 @@ static int brcms_cont_running_step(struct brcms_info *wl,
 			return 0;
 		retry = ref.origin == BRCMS_CONT_OLD_BATCH && m->ever_posted;
 		sequence = m->seq_ctrl >> 4;
-		if (!error && retry && p->scb.scb_ampdu.ini[p->tx.tid].txretry[
-		    sequence % AMPDU_TX_BA_MAX_WSIZE] == U8_MAX)
+		if (!error && retry && brcms_ampdu_retry_count(&p->scb, p->tx.tid, sequence) == U8_MAX)
 			return brcms_cont_running_fault(wl, p, "continuous CONT retry budget overflow");
 		if (!error)
 			error = dma_cont_try_submit(wlc->hw->di[TX_AC_BE_FIFO], m->skb, &ref);
@@ -2556,7 +2566,7 @@ static int brcms_cont_running_step(struct brcms_info *wl,
 		s->physical_serial = r->grant.serial;
 		s->physical_deadline = jiffies + msecs_to_jiffies(1500);
 		if (retry) {
-			p->scb.scb_ampdu.ini[p->tx.tid].txretry[sequence % AMPDU_TX_BA_MAX_WSIZE]++;
+			brcms_ampdu_retry_increment(&p->scb, p->tx.tid, sequence);
 			brcms_exp_tx4_note(wlc, &p->tx, sequence, false, false);
 		}
 		return 1;
@@ -3261,13 +3271,13 @@ static struct brcms_cont_member *
 brcms_stream_retry_member(struct brcms_c_info *wlc, struct brcms_exp_tx4 *e,
 			  struct sk_buff *skb, bool report)
 {
-	struct brcms_cont_ref ref;
+	struct brcms_cont_publication publication;
 	struct brcms_cont_member *m;
 	if (!e || !brcms_exp_owner_matches(wlc, e, skb) ||
-	    brcms_cont_publication_ref(wlc, skb, NULL, 0, true, &ref) ||
-	    ref.origin != BRCMS_CONT_OLD_BATCH || ref.slot != e->slot)
+	    brcms_cont_prepare_publication(wlc, skb, NULL, 0, true, &publication) ||
+	    publication.ref.origin != BRCMS_CONT_OLD_BATCH || publication.ref.slot != e->slot)
 		return NULL;
-	m = &wlc->wl->stream_peers[ref.slot].cont_bank.members[ref.member];
+	m = publication.member;
 	if (!m->retry_template_valid || !m->ever_posted ||
 	    m->report_pending != report || m->posted || m->terminal || m->cpu_pending)
 		return NULL;
@@ -3348,7 +3358,7 @@ static bool brcms_stream_expire_held(struct brcms_info *wl,
 		skb = brcms_stream_held_pop(e);
 		h = (void *)(skb->data + D11_TXH_LEN + D11_PHY_HDR_LEN);
 		seq = le16_to_cpu(h->seq_ctrl) >> 4;
-		e->scb->scb_ampdu.ini[e->tid].txretry[seq % AMPDU_TX_BA_MAX_WSIZE] = 0;
+		brcms_ampdu_retry_clear(e->scb, e->tid, seq);
 		if (cancelled)
 			wl->wlc->cc.closed_retry++;
 		else
@@ -3415,7 +3425,7 @@ static int brcms_stream_retry_submit(struct brcms_c_info *wlc,
 			return brcms_stream_expire_held(wl, e, true) ? 0 : -EPROTO;
 		h = (void *)(frames[i]->data + D11_TXH_LEN + D11_PHY_HDR_LEN);
 		sequences[i] = le16_to_cpu(h->seq_ctrl) >> 4;
-		if (e->scb->scb_ampdu.ini[e->tid].txretry[sequences[i] % AMPDU_TX_BA_MAX_WSIZE] == U8_MAX)
+		if (brcms_ampdu_retry_count(e->scb, e->tid, sequences[i]) == U8_MAX)
 			return brcms_stream_retry_fault(wlc, "prepared retry budget overflow");
 		memcpy(rates[i], IEEE80211_SKB_CB(frames[i])->status.rates, sizeof(rates[i]));
 	}
@@ -3438,7 +3448,7 @@ static int brcms_stream_retry_submit(struct brcms_c_info *wlc,
 	}
 	for (i = 0; i < (unsigned int)ret; i++) {
 		brcms_stream_held_pop(e); /* clears CPU entries without touching skb */
-		e->scb->scb_ampdu.ini[e->tid].txretry[sequences[i] % AMPDU_TX_BA_MAX_WSIZE]++;
+		brcms_ampdu_retry_increment(e->scb, e->tid, sequences[i]);
 		brcms_exp_tx4_note(wlc, e, sequences[i], false, false);
 	}
 	e->last_mcs = mcs;
@@ -3990,7 +4000,7 @@ static void brcms_exp_tx16_drain(struct work_struct *work)
 				struct sk_buff *skb = brcms_stream_held_pop(e);
 				struct ieee80211_hdr *h = (void *)(skb->data + D11_TXH_LEN + D11_PHY_HDR_LEN);
 				u16 seq = le16_to_cpu(h->seq_ctrl) >> 4;
-				e->scb->scb_ampdu.ini[e->tid].txretry[seq % AMPDU_TX_BA_MAX_WSIZE] = 0;
+				brcms_ampdu_retry_clear(e->scb, e->tid, seq);
 				brcms_exp_tx4_note(wl->wlc, e, seq, false, true);
 				brcms_stream_fail_skb(wl, skb, true, true);
 			}
@@ -4085,11 +4095,11 @@ static void brcms_exp_tx4_watchdog(struct work_struct *work)
 static bool brcms_stream_rates(struct ieee80211_sta *sta,
 			       struct ieee80211_tx_info *ti, bool peer40)
 {
-	int i, m, best = -1;
-	for (m = 0; m <= 15; m++)
-		if (sta->deflink.ht_cap.mcs.rx_mask[m / 8] & BIT(m % 8))
-			best = m;
-	if (best < 0)
+	const u8 *mask = sta->deflink.ht_cap.mcs.rx_mask;
+	u16 supported = mask[0] | (mask[1] << 8);
+	int i;
+
+	if (!supported)
 		return false;
 	for (i = 0; i < 2; i++) {
 		struct ieee80211_tx_rate *r = &ti->control.rates[i];
@@ -4097,8 +4107,8 @@ static bool brcms_stream_rates(struct ieee80211_sta *sta,
 			continue;
 		if (!(r->flags & IEEE80211_TX_RC_MCS))
 			return false;
-		if (r->idx > 15 || !(sta->deflink.ht_cap.mcs.rx_mask[r->idx / 8] & BIT(r->idx % 8)))
-			r->idx = best;
+		if (r->idx > 15 || !(supported & BIT(r->idx)))
+			r->idx = fls(supported) - 1;
 		if (!peer40)
 			r->flags &= ~IEEE80211_TX_RC_40_MHZ_WIDTH;
 	}
@@ -4453,10 +4463,11 @@ static u16 brcms_ps_tim(struct brcms_exp_peer *p)
 
 static bool brcms_ps_ready(struct brcms_info *wl)
 {
-	unsigned int i;
+	unsigned int i, slots;
 	if (!wl->stream_peers || !wl->wlc->hw->txs.runtime)
 		return false;
-	for (i = 0; i < BRCMS_STREAM_PEERS; i++) {
+	slots = brcms_peer_span(wl);
+	for (i = 0; i < slots; i++) {
 		struct brcms_exp_peer *p = &wl->stream_peers[i];
 		if (!p->used || p->detached || !p->tx.sta)
 			continue;
@@ -4597,12 +4608,18 @@ static void brcms_ps_finish_empty(struct brcms_info *wl, struct brcms_exp_peer *
 	p->ps.fence = wl->wlc->hw->txs.runtime->reports.order_serial;
 }
 
-static void brcms_ps_report_complete(struct brcms_info *wl, u64 serial)
+/* True if completing a power-save response asked for native work. */
+bool brcms_ps_report_returned(struct brcms_info *wl, u64 serial, bool live, u32 flags)
 {
-	unsigned int i;
+	unsigned int i, slots;
+	bool changed = false;
+
+	lockdep_assert_held(&wl->lock);
+	brcms_mechanism_ps_returned(wl, serial, live, flags);
 	if (!wl->stream_peers)
-		return;
-	for (i = 0; i < BRCMS_STREAM_PEERS; i++) {
+		return false;
+	slots = brcms_peer_span(wl);
+	for (i = 0; i < slots; i++) {
 		struct brcms_exp_peer *p = &wl->stream_peers[i];
 		if (p->ps.phase == 3 && p->ps.report_serial == serial) {
 			/* The real core status/EOSP call has returned. */
@@ -4610,8 +4627,10 @@ static void brcms_ps_report_complete(struct brcms_info *wl, u64 serial)
 			p->ps.native_serial = p->ps.physical_serial = 0;
 			memset(&p->ps.ref, 0, sizeof(p->ps.ref));
 			brcms_native_schedule(wl->wlc);
+			changed = true;
 		}
 	}
+	return changed;
 }
 
 void brcms_ps_report_queued(struct brcms_c_info *wlc,
@@ -4892,6 +4911,8 @@ static void brcms_core_block_locked(struct brcms_info *wl)
 {
 	lockdep_assert_held(&wl->lock);
 	wl->wake_mask &= ~WAKE_CORE;
+	if (wl->wake_first == WAKE_CORE)
+		wl->wake_first = wl->wake_mask;
 	wl->core_closed = true;
 	wl->core_rx_closed = true;
 }
@@ -4935,7 +4956,8 @@ static void brcms_core_relay(struct work_struct *work)
 static unsigned int brcms_core_drain(struct brcms_info *wl, unsigned int budget, bool closing)
 {
 	unsigned int consumed = 0;
-	bool tx_released = false;
+	struct brcms_core_delivery d = {0};
+	int event;
 	lockdep_assert_wiphy(wl->wiphy);
 	local_bh_disable();
 	rcu_read_lock();
@@ -4945,68 +4967,53 @@ static unsigned int brcms_core_drain(struct brcms_info *wl, unsigned int budget,
 	    (wl->core_closed && !closing))
 		goto out;
 	wl->core_running = true;
-	if (!closing)
+	if (!closing) {
+		wl->producers |= PROD_CORE;
 		brcms_ps_service(wl);
-	while (consumed < min_t(unsigned int, budget, BRCMS_CORE_BUDGET)) {
-		struct brcms_core_report_delivery tx = {0};
-		struct brcms_core_rx_entry rx = {0};
+	}
+	budget = min_t(unsigned int, budget, BRCMS_CORE_BUDGET);
+	event = brcms_core_step(wl->wlc, &d, BRCMS_CORE_NONE, closing, budget != 0);
+	while (event > BRCMS_CORE_NONE) {
 		struct ieee80211_sta *sta = NULL;
-		bool receive = false;
-		u32 status_flags = 0;
-		int error, event;
-		/* A handback consumes one existing report credit and really removes
-		 * one native slot; full credit pools leave the CPU owner untouched. */
-		if (!closing && dma_native_ps_handoff(wl->wlc->hw) < 0)
-			break;
-		event = brcms_core_next(wl->wlc, &tx, &rx);
-		if (event <= BRCMS_CORE_NONE)
-			break;
+
 		if (event == BRCMS_CORE_TX) {
-			sta = brcms_core_report_sta(wl->wlc, &tx.ref);
-			status_flags = IEEE80211_SKB_CB(tx.skb)->flags;
+			sta = brcms_core_report_sta(wl->wlc, &d.tx.ref);
+			d.sta_live = !!sta;
+			d.flags = IEEE80211_SKB_CB(d.tx.skb)->flags;
 		} else {
-			receive = !wl->core_rx_closed && !wl->tearing_down && wl->pub->up &&
-				wl->wlc->vif && rx.vif_generation == wl->cont_vif_generation &&
-				(rx.cc_slot == 0x80 ?
-				 !rx.cc_epoch && !(IEEE80211_SKB_RXCB(rx.skb)->flag & RX_FLAG_DECRYPTED) :
-				 ((IEEE80211_SKB_RXCB(rx.skb)->flag & RX_FLAG_DECRYPTED) &&
-				  rx.cc_epoch == wl->wlc->cc.used && (wl->wlc->cc.sw || wl->wlc->cc.rx_on) &&
-				  brcms_cc_live(wl->wlc, rx.cc_slot)));
-			if (!receive)
+			d.receive = !wl->core_rx_closed && !wl->tearing_down && wl->pub->up &&
+				wl->wlc->vif && d.rx.vif_generation == wl->cont_vif_generation &&
+				(d.rx.cc_slot == 0x80 ?
+				 !d.rx.cc_epoch && !(IEEE80211_SKB_RXCB(d.rx.skb)->flag & RX_FLAG_DECRYPTED) :
+				 ((IEEE80211_SKB_RXCB(d.rx.skb)->flag & RX_FLAG_DECRYPTED) &&
+				  d.rx.cc_epoch == wl->wlc->cc.used && (wl->wlc->cc.sw || wl->wlc->cc.rx_on) &&
+				  brcms_cc_live(wl->wlc, d.rx.cc_slot)));
+			if (!d.receive)
 				wl->wlc->hw->txs.runtime->rx.dropped++;
 		}
 		spin_unlock_bh(&wl->lock);
 		if (event == BRCMS_CORE_TX) {
 			struct ieee80211_tx_status status = {.sta = sta,
-				.info = IEEE80211_SKB_CB(tx.skb), .skb = tx.skb};
+				.info = IEEE80211_SKB_CB(d.tx.skb), .skb = d.tx.skb};
 			/* Explicit NULL for stale assoc/BA: no address-based STA lookup.
 			 * The core skips filtered requeue without a STA; ACK is unchanged. */
 			ieee80211_tx_status_ext(wl->pub->ieee_hw, &status);
-		} else if (receive) {
-			ieee80211_rx_napi(wl->pub->ieee_hw, NULL, rx.skb, NULL);
+		} else if (d.receive) {
+			ieee80211_rx_napi(wl->pub->ieee_hw, NULL, d.rx.skb, NULL);
 		} else {
-			brcmu_pkt_buf_free_skb(rx.skb);
+			brcmu_pkt_buf_free_skb(d.rx.skb);
 		}
 		spin_lock_bh(&wl->lock);
-		/* The callback consumed the object. Only scalar receipts remain. */
-		error = event == BRCMS_CORE_TX ? brcms_core_report_complete_batch(wl->wlc, &tx.token, false) :
-			brcms_core_rx_complete(wl->wlc, rx.order, rx.vif_generation);
-		if (!error && receive && wl->wlc->cc.quarantine)
-			brcms_cc_rx_done(wl->wlc, rx.cc_epoch, rx.cc_slot);
-		if (!error && event == BRCMS_CORE_TX) {
-			tx_released = true;
-			brcms_mechanism_ps_returned(wl, tx.token.serial, !!sta, status_flags);
-			brcms_ps_report_complete(wl, tx.token.serial);
-		}
 		consumed++;
-		if (error)
-			break;
+		event = brcms_core_step(wl->wlc, &d, event, closing, consumed < budget);
 	}
-	if (tx_released)
+	if (d.tx_released)
 		brcms_core_report_flush_released(wl->wlc);
 	wl->core_running = false;
 	if (!wl->core_closed && brcms_core_ready(wl))
 		brcms_core_schedule(wl->wlc); /* relay waits for this wiphy turn */
+	if (!closing)
+		brcms_wake_end(wl, PROD_CORE);
 out:
 	spin_unlock_bh(&wl->lock);
 	rcu_read_unlock();
@@ -5083,6 +5090,8 @@ static void brcms_pull_block_locked(struct brcms_info *wl)
 {
 	lockdep_assert_held(&wl->lock);
 	wl->wake_mask &= ~WAKE_PULL;
+	if (wl->wake_first == WAKE_PULL)
+		wl->wake_first = wl->wake_mask;
 	wl->pull_closed = true;
 	wl->pull_resched = false;
 	wl->pull_stream_enqueued = false;
@@ -5230,6 +5239,23 @@ static bool brcms_pull_round(struct brcms_info *wl, u8 first_ac)
 	return again || !budget || !nonbe;
 }
 
+/* At the end of a real PULL callback we already own wiphy. Forward a
+ * lone deferred CORE notification to its usual queue. Same-class repeats
+ * and all CORE exits still go through the relay to yield the mutex. */
+static void brcms_pull_forward_core(struct brcms_info *wl)
+{
+	lockdep_assert_wiphy(wl->wiphy);
+	lockdep_assert_held(&wl->lock);
+	if (wl->producers != PROD_PULL || !wl->wake_deferred ||
+	    wl->wake_mask != WAKE_CORE || !wl->wlc->cc.adaptive ||
+	    wl->wlc->cc.scalar || wl->core_closed || !brcms_core_ready(wl))
+		return;
+
+	wiphy_work_queue(wl->wiphy, &wl->core_work);
+	wl->wake_mask = wl->wake_first = 0;
+	wl->wlc->cc.forwarded++;
+}
+
 static void brcms_pull_work(struct wiphy *wiphy, struct wiphy_work *work)
 {
 	struct brcms_info *wl = container_of(work, struct brcms_info, pull_work);
@@ -5246,6 +5272,7 @@ static void brcms_pull_work(struct wiphy *wiphy, struct wiphy_work *work)
 		goto out;
 	}
 	wl->pull_running = true;
+	wl->producers |= PROD_PULL;
 	wl->pull_resched = false;
 	first_ac = wl->pull_next_ac;
 	wl->pull_next_ac = (first_ac + 1) % IEEE80211_NUM_ACS;
@@ -5260,6 +5287,8 @@ static void brcms_pull_work(struct wiphy *wiphy, struct wiphy_work *work)
 	}
 	if (again)
 		brcms_pull_schedule(wl->wlc); /* relay waits for this wiphy round to return */
+	brcms_pull_forward_core(wl);
+	brcms_wake_end(wl, PROD_PULL);
 out:
 	spin_unlock_bh(&wl->lock);
 	rcu_read_unlock();
@@ -5858,6 +5887,7 @@ brcms_ops_sta_add(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
 		}
 		wl->stream_assoc_generation[i]++;
 		memset(p, 0, sizeof(*p)); /* no work objects in pool slots */
+		wl->stream_span = max_t(unsigned int, wl->stream_span, i + 1);
 		p->used = true;
 		brcms_c_init_scb(&p->scb);
 		p->scb.scb_ampdu.max_pdu = BRCMS_EXP_TX16_BATCH;
@@ -6423,6 +6453,7 @@ static int ieee_hw_rate_init(struct ieee80211_hw *hw)
 static int ieee_hw_init(struct ieee80211_hw *hw)
 {
 	ieee80211_hw_set(hw, AMPDU_AGGREGATION);
+	ieee80211_hw_set(hw, SUPPORT_FAST_XMIT);
 	ieee80211_hw_set(hw, SIGNAL_DBM);
 	ieee80211_hw_set(hw, REPORTS_TX_ACK_STATUS);
 	ieee80211_hw_set(hw, MFP_CAPABLE);
@@ -6550,6 +6581,7 @@ static struct brcms_info *brcms_attach(struct bcma_device *pdev)
 		(experimental_43224_stream_tid == 0 || experimental_43224_stream_tid == 3) &&
 		wl->experimental_43224_regdb && wl->experimental_ht40_enabled;
 	if (wl->experimental_tx4_enabled) {
+		wl->stream_span = 0;
 		wl->stream_peers = kcalloc(BRCMS_STREAM_PEERS, sizeof(*wl->stream_peers), GFP_KERNEL);
 		if (!wl->stream_peers)
 			goto fail;

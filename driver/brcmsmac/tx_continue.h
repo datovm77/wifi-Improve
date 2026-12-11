@@ -58,8 +58,19 @@ struct brcms_cont_member {
 	u8 retry_template[BRCMS_CONT_RETRY_PREFIX_LEN];
 	bool retry_template_valid;
 	u8 format;
+	/* A retry may already be posted while the previous report is pending.
+	 * Terminal members retire only after DMA, CPU and report obligations end.
+	 */
 	bool ever_posted, posted, report_pending, terminal, cpu_pending;
 	unsigned long held_deadline; /* original absolute deadline, never renewed */
+};
+
+/* Stack-only publication receipt. Only ref may enter a DMA sidecar.
+ * Prepared, consumed and discarded in one wl->lock critical section.
+ */
+struct brcms_cont_publication {
+	struct brcms_cont_ref ref;
+	struct brcms_cont_member *member;
 };
 
 struct brcms_cont_bank {
@@ -81,16 +92,16 @@ bool brcms_cont_cancel_bank(struct brcms_c_info *wlc, struct brcms_exp_peer *pee
 void brcms_cont_note_terminal(struct brcms_c_info *wlc,
 			      struct brcms_exp_tx4 *owner, u16 sequence);
 
-int brcms_cont_publication_ref(struct brcms_c_info *wlc, struct sk_buff *skb,
+int brcms_cont_prepare_publication(struct brcms_c_info *wlc, struct sk_buff *skb,
 			       struct ieee80211_sta *sta, u32 cookie, bool ampdu,
-			       struct brcms_cont_ref *ref);
+			       struct brcms_cont_publication *publication);
 bool brcms_cont_posted_valid(struct brcms_c_info *wlc,
 			     const struct brcms_cont_ref *ref,
 			     const struct sk_buff *skb);
 bool brcms_cont_stopped_member(struct brcms_c_info *wlc,
 		const struct brcms_cont_ref *ref, struct sk_buff *skb, bool aggregate, bool commit);
-void brcms_cont_published(struct brcms_c_info *wlc,
-			  const struct brcms_cont_ref *ref, struct sk_buff *skb);
+void brcms_cont_publish_prevalidated_locked(struct brcms_c_info *wlc,
+					    const struct brcms_cont_publication *publication);
 void brcms_cont_report_begin(struct brcms_c_info *wlc,
 			     const struct brcms_cont_ref *ref, struct sk_buff *skb);
 bool brcms_cont_report_valid(struct brcms_c_info *wlc,
@@ -114,7 +125,8 @@ struct brcms_cont_member *brcms_cont_cpu_member(struct brcms_c_info *wlc,
 					       const struct brcms_cont_ref *ref);
 int brcms_c_cont_prepare_single(struct brcms_c_info *wlc,
 			       const struct brcms_cont_ref *ref);
-bool brcms_cont_single_valid(struct brcms_c_info *wlc,
+void brcms_cont_single_built_locked(struct brcms_c_info *wlc, struct brcms_cont_member *member);
+struct brcms_cont_member *brcms_cont_single_member(struct brcms_c_info *wlc,
 			     const struct brcms_cont_ref *ref, struct sk_buff *skb);
 bool brcms_cont_single_complete(struct brcms_c_info *wlc,
 				const struct brcms_cont_ref *ref,

@@ -36,22 +36,16 @@
 /* Board has an external LNA in 2.4GHz band */
 #define BFL_EXTLNA		0x00001000
 /* Board has no PA */
-#define BFL_NOPA		0x00010000
 /* Power topology uses BUCKBOOST */
-#define BFL_BUCKBOOST		0x00200000
 /* Board has FEM and switch to share antenna w/ BT */
 #define BFL_FEM_BT		0x00400000
 /* Power topology doesn't use CBUCK */
-#define BFL_NOCBUCK		0x00800000
 /* Power topology uses PALDO */
-#define BFL_PALDO		0x02000000
 /* Board has an external LNA in 5GHz band */
-#define BFL_EXTLNA_5GHz		0x10000000
 
 /* boardflags2 */
 
 /* Board has an external rxbb regulator */
-#define BFL2_RXBB_INT_REG_DIS	0x00000001
 /* Flag to implement alternative A-band PLL settings */
 #define BFL2_APLL_WAR		0x00000002
 /* Board permits enabling TX Power Control */
@@ -61,7 +55,6 @@
 /* Board supports 5G band power gain */
 #define BFL2_5G_PWRGAIN		0x00000010
 /* Board overrides ASPM and Clkreq settings */
-#define BFL2_PCIEWAR_OVR	0x00000020
 #define BFL2_LEGACY		0x00000080
 /* 4321mcm93 board uses Skyworks FEM */
 #define BFL2_SKWRKFEM_BRD	0x00000100
@@ -75,7 +68,6 @@
 #define BFL2_2G_SPUR_WAR	0x00002000
 /* Flag to widen G-band PLL loop b/w */
 #define BFL2_GPLL_WAR2	        0x00010000
-#define BFL2_IPALVLSHIFT_3P3    0x00020000
 /* Use internal envelope detector for TX IQCAL */
 #define BFL2_INTERNDET_TXIQCAL  0x00040000
 /* Keep the buffered Xtal output from radio "ON". Most drivers will turn it
@@ -97,7 +89,6 @@
 #define D11CONF		(1 << 23)
 #define NCONF		(1 << 6)
 #define LCNCONF		0
-#define SSLPNCONF	0
 
 /********************************************************************
  * Phy/Core Configuration.  Defines macros to check core phy/rev *

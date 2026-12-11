@@ -32,13 +32,19 @@ static bool brcms_core_reports_valid(const struct brcms_core_reports *q)
 	    q->reserved > q->used || q->active > BRCMS_CORE_TX_REPORT_MAX ||
 	    q->used != q->queued + q->reserved + !!q->active)
 		return false;
-	for (i = 0; i < BRCMS_CORE_TX_REPORT_MAX; i++) {
+	/* The inactive part of the FIFO is all zero, including across wrap.
+	 * A nonzero byte there is an invalid ledger even if all counts agree. */
+	{
+		unsigned int tail = (q->head + q->queued) % BRCMS_CORE_TX_REPORT_MAX;
+		unsigned int unused = BRCMS_CORE_TX_REPORT_MAX - q->queued;
+		unsigned int first = min_t(unsigned int, unused, BRCMS_CORE_TX_REPORT_MAX - tail);
+
+		if ((first && memchr_inv(q->queue + tail, 0, first)) ||
+		    (unused > first && memchr_inv(q->queue, 0, unused - first)))
+			return false;
+	}
+	for (i = 0; i < q->queued; i++) {
 		unsigned int encoded = q->queue[(q->head + i) % BRCMS_CORE_TX_REPORT_MAX];
-		if (i >= q->queued) {
-			if (encoded)
-				return false;
-			continue;
-		}
 		if (!encoded || encoded > BRCMS_CORE_TX_REPORT_MAX ||
 		    (seen & (1ULL << (encoded - 1))) ||
 		    q->entries[encoded - 1].state != BRCMS_REPORT_QUEUED)
@@ -51,8 +57,9 @@ static bool brcms_core_reports_valid(const struct brcms_core_reports *q)
 	for (i = 0; i < BRCMS_CORE_TX_REPORT_MAX; i++) {
 		const struct brcms_core_report_entry *e = &q->entries[i];
 		if (e->state == BRCMS_REPORT_FREE) {
-			if (e->skb || e->serial || e->order || e->ref.assoc_generation || e->ref.ba_generation ||
-			    e->ref.vif_generation || e->ref.slot || e->ref.tid)
+			if (((unsigned long)e->skb | e->serial | e->order |
+			     e->ref.assoc_generation | e->ref.ba_generation |
+			     e->ref.vif_generation | e->ref.slot | e->ref.tid) != 0)
 				return false;
 			continue;
 		}
@@ -83,18 +90,29 @@ static bool brcms_core_reports_valid(const struct brcms_core_reports *q)
 	return reserved == q->reserved && queued == q->queued && active == !!q->active;
 }
 
-/* Most unused slots were zeroed at allocation or retirement. Check the
- * contiguous byte range first. Nonzero struct padding is legal. */
+/* Validate only ownership fields. Independent accumulators let the CPU
+ * check multiple entries without testing padding or branching per word. */
 static bool brcms_core_rx_empty(const struct brcms_core_rx_entry *entries,
 				unsigned int count)
 {
-	unsigned int i;
+	while (count) {
+		unsigned int i, n = min_t(unsigned int, count, 4);
+		unsigned long pointers = 0;
+		u64 orders = 0;
+		u32 generations = 0;
+		u8 slots = 0;
 
-	if (!count || !memchr_inv(entries, 0, count * sizeof(*entries)))
-		return true;
-	for (i = 0; i < count; i++)
-		if (entries[i].skb || entries[i].order || entries[i].vif_generation || entries[i].cc_slot || entries[i].cc_epoch)
+		for (i = 0; i < n; i++) {
+			pointers |= (unsigned long)entries[i].skb;
+			orders |= entries[i].order;
+			generations |= entries[i].vif_generation | entries[i].cc_epoch;
+			slots |= entries[i].cc_slot;
+		}
+		if (pointers | orders | generations | slots)
 			return false;
+		entries += n;
+		count -= n;
+	}
 	return true;
 }
 
@@ -171,13 +189,14 @@ bool brcms_core_report_pending(const struct brcms_hardware *hw, u16 slot, u32 ge
 	unsigned int i;
 	if (!brcms_txs_continuous_profile(hw) || !r)
 		return false;
-	if ((!brcms_core_reports_valid(&r->reports) || !brcms_core_rx_valid(r)))
+	if (!brcms_core_reports_valid(&r->reports) || !brcms_core_rx_valid(r))
 		return true;
+	if (slot == 0xffff)
+		return r->reports.used != 0;
 	for (i = 0; i < BRCMS_CORE_TX_REPORT_MAX; i++) {
 		const struct brcms_core_report_entry *e = &r->reports.entries[i];
-		if (e->state != BRCMS_REPORT_FREE &&
-		    (slot == 0xffff || (e->ref.slot == slot &&
-				       (!generation || e->ref.assoc_generation == generation))))
+		if (e->state != BRCMS_REPORT_FREE && e->ref.slot == slot &&
+		    (!generation || e->ref.assoc_generation == generation))
 			return true;
 	}
 	return false;
@@ -185,45 +204,83 @@ bool brcms_core_report_pending(const struct brcms_hardware *hw, u16 slot, u32 ge
 
 /* Credit is not permission to publish. Known CPU cleanup may reserve while
  * the hardware is held/stopped; physical callers must check their own gate. */
+int brcms_core_report_reserve_many(struct brcms_c_info *wlc,
+		const struct brcms_core_report_ref *ref, struct sk_buff *frames[],
+		unsigned int count, struct brcms_core_report_token *tokens)
+{
+	struct brcms_tx_runtime *r = wlc->hw->txs.runtime;
+	unsigned int member;
+	bool empty_batch = false;
+
+	lockdep_assert_held(&wlc->wl->lock);
+	if (!tokens)
+		return brcms_core_report_fault(wlc, "core report token already owned");
+	if (!frames || !count || count > BRCMS_FID_MAX_MEMBERS)
+		return -EINVAL;
+	for (member = 0; member < count; member++) {
+		struct brcms_core_report_token *token = &tokens[member];
+		struct sk_buff *skb = frames[member];
+		struct brcms_core_reports *q;
+		unsigned int i, index = BRCMS_CORE_TX_REPORT_MAX;
+
+		if (token->serial)
+			return brcms_core_report_fault(wlc, "core report token already owned");
+		if (!brcms_txs_continuous_profile(wlc->hw) || !r)
+			return -ESHUTDOWN;
+		q = &r->reports;
+		/* Successful members only convert a verified FREE slot to RESERVED.
+		 * Nothing calls out or unlocks between them. Alias and credit checks
+		 * below see every earlier reservation, including on a partial failure.
+		 */
+		if (r->native_queue_unknown ||
+		    ((!member || !wlc->cc.adaptive || wlc->cc.scalar) &&
+		     (!brcms_core_reports_valid(q) || !brcms_core_rx_valid(r))))
+			return brcms_core_report_fault(wlc, "core report ledger invalid");
+		if (!skb || !brcms_core_report_ref_valid(ref))
+			return -EINVAL;
+		if (!member)
+			empty_batch = count >= 16 && wlc->cc.adaptive && !wlc->cc.scalar &&
+				      !q->used && !r->rx.queued;
+		/* With an audited empty ledger the only possible aliases are the
+		 * successful prefix of this call. No callbacks or unlocks intervene.
+		 */
+		if (empty_batch) {
+			for (i = 0; i < member; i++)
+				if (frames[i] == skb)
+					return brcms_core_report_fault(wlc, "core reservation aliases queued RX/TX");
+		} else if (brcms_core_skb_refs(r, skb)) {
+			return brcms_core_report_fault(wlc, "core reservation aliases queued RX/TX");
+		}
+		if (q->used == BRCMS_CORE_TX_REPORT_MAX)
+			return -EAGAIN;
+		for (i = 0; i < BRCMS_CORE_TX_REPORT_MAX; i++) {
+			unsigned int n = (q->cursor + i) % BRCMS_CORE_TX_REPORT_MAX;
+			/* The same lock still protects the full alias check above. */
+			if (q->entries[n].state == BRCMS_REPORT_FREE) {
+				index = n;
+				break;
+			}
+		}
+		if (index == BRCMS_CORE_TX_REPORT_MAX)
+			return -EAGAIN;
+		if (q->serial == ~(u64)0)
+			return brcms_core_report_fault(wlc, "core report serial exhausted");
+		q->entries[index] = (struct brcms_core_report_entry){.skb = skb, .ref = *ref,
+			.serial = ++q->serial, .state = BRCMS_REPORT_RESERVED};
+		q->reserved++; q->used++;
+		q->cursor = (index + 1) % BRCMS_CORE_TX_REPORT_MAX;
+		*token = (struct brcms_core_report_token){.serial = q->serial, .index = index};
+	}
+	if (empty_batch && (!brcms_core_reports_valid(&r->reports) || !brcms_core_rx_valid(r)))
+		return brcms_core_report_fault(wlc, "core report ledger invalid");
+	return 0;
+}
+
 int brcms_core_report_reserve(struct brcms_c_info *wlc,
 		const struct brcms_core_report_ref *ref, struct sk_buff *skb,
 		struct brcms_core_report_token *token)
 {
-	struct brcms_tx_runtime *r = wlc->hw->txs.runtime;
-	struct brcms_core_reports *q;
-	unsigned int i, index = BRCMS_CORE_TX_REPORT_MAX;
-	lockdep_assert_held(&wlc->wl->lock);
-	if (!token || token->serial)
-		return brcms_core_report_fault(wlc, "core report token already owned");
-	if (!brcms_txs_continuous_profile(wlc->hw) || !r)
-		return -ESHUTDOWN;
-	q = &r->reports;
-	if (r->native_queue_unknown || !brcms_core_reports_valid(q) || !brcms_core_rx_valid(r))
-		return brcms_core_report_fault(wlc, "core report ledger invalid");
-	if (!skb || !brcms_core_report_ref_valid(ref))
-		return -EINVAL;
-	if (brcms_core_skb_refs(r, skb))
-		return brcms_core_report_fault(wlc, "core reservation aliases queued RX/TX");
-	if (q->used == BRCMS_CORE_TX_REPORT_MAX)
-		return -EAGAIN;
-	for (i = 0; i < BRCMS_CORE_TX_REPORT_MAX; i++) {
-		unsigned int n = (q->cursor + i) % BRCMS_CORE_TX_REPORT_MAX;
-		/* The same lock still protects the full alias check above. */
-		if (q->entries[n].state == BRCMS_REPORT_FREE) {
-			index = n;
-			break;
-		}
-	}
-	if (index == BRCMS_CORE_TX_REPORT_MAX)
-		return -EAGAIN;
-	if (q->serial == ~(u64)0)
-		return brcms_core_report_fault(wlc, "core report serial exhausted");
-	q->entries[index] = (struct brcms_core_report_entry){.skb = skb, .ref = *ref,
-		.serial = ++q->serial, .state = BRCMS_REPORT_RESERVED};
-	q->reserved++; q->used++;
-	q->cursor = (index + 1) % BRCMS_CORE_TX_REPORT_MAX;
-	*token = (struct brcms_core_report_token){.serial = q->serial, .index = index};
-	return 0;
+	return brcms_core_report_reserve_many(wlc, ref, &skb, 1, token);
 }
 
 static bool brcms_core_report_matches(const struct brcms_core_reports *q,
@@ -278,14 +335,41 @@ bool brcms_core_group_owned(const struct brcms_hardware *hw,
 	return true;
 }
 
-bool brcms_core_report_retired(const struct brcms_hardware *hw,
-        const struct brcms_core_report_token *token)
+bool brcms_core_group_finished(const struct brcms_hardware *hw,
+		const struct brcms_core_report_ref *ref,
+		const struct brcms_dma_tx_completion *done)
 {
 	const struct brcms_tx_runtime *r = hw->txs.runtime;
-	return brcms_txs_continuous_profile(hw) && r && !r->native_queue_unknown &&
-		brcms_core_reports_valid(&r->reports) && brcms_core_rx_valid(r) && token && token->serial &&
-		token->serial <= r->reports.serial && token->index < BRCMS_CORE_TX_REPORT_MAX &&
-		r->reports.entries[token->index].serial != token->serial;
+	unsigned int i;
+	bool batch = hw->wlc->cc.adaptive && !hw->wlc->cc.scalar;
+	u32 all;
+
+	lockdep_assert_held(&hw->wlc->wl->lock);
+	if (!brcms_txs_continuous_profile(hw) || !r || r->native_queue_unknown ||
+	    !ref || !done || !done->count || done->count > BRCMS_FID_MAX_MEMBERS)
+		return false;
+	all = done->count == 32 ? U32_MAX : BIT(done->count) - 1;
+	if ((done->reports_queued | done->reports_released) != all ||
+	    (done->reports_queued & done->reports_released))
+		return false;
+	/* All member lookups are read-only under the same lock. */
+	for (i = 0; i < done->count; i++) {
+		const struct brcms_core_report_token *token = &done->reports[i];
+
+		if ((!i || !batch) &&
+		    (!brcms_core_reports_valid(&r->reports) || !brcms_core_rx_valid(r)))
+			return false;
+		if (done->reports_queued & BIT(i)) {
+			if (!cc_report_member(hw, token, done->frames[i], ref,
+					      BRCMS_REPORT_QUEUED))
+				return false;
+		} else if (!token->serial || token->serial > r->reports.serial ||
+			   token->index >= BRCMS_CORE_TX_REPORT_MAX ||
+			   r->reports.entries[token->index].serial == token->serial) {
+			return false;
+		}
+	}
+	return true;
 }
 
 static void brcms_core_report_released(struct brcms_c_info *wlc)
@@ -313,18 +397,14 @@ int brcms_core_report_release(struct brcms_c_info *wlc, struct brcms_core_report
 	return 0;
 }
 
-int brcms_core_report_enqueue(struct brcms_c_info *wlc,
-		const struct brcms_core_report_token *token, struct sk_buff *skb)
+/* Both callers validated the RESERVED entry under wl->lock. No callback
+ * or unlock may separate that validation from this transition. */
+static int brcms_core_report_queue_reserved(struct brcms_c_info *wlc,
+		const struct brcms_core_report_token *token)
 {
-	struct brcms_tx_runtime *r = wlc->hw->txs.runtime;
-	struct brcms_core_reports *q;
+	struct brcms_core_reports *q = &wlc->hw->txs.runtime->reports;
+
 	lockdep_assert_held(&wlc->wl->lock);
-	if (!brcms_txs_continuous_profile(wlc->hw) || !r || r->native_queue_unknown ||
-	    (!brcms_core_reports_valid(&r->reports) || !brcms_core_rx_valid(r)) ||
-	    !brcms_core_report_matches(&r->reports, token, BRCMS_REPORT_RESERVED) ||
-	    r->reports.entries[token->index].skb != skb)
-		return brcms_core_report_fault(wlc, "core report CPU enqueue mismatch");
-	q = &r->reports;
 	if (q->order_serial == ~(u64)0)
 		return brcms_core_report_fault(wlc, "core event order exhausted");
 	q->entries[token->index].order = ++q->order_serial;
@@ -335,10 +415,30 @@ int brcms_core_report_enqueue(struct brcms_c_info *wlc,
 	return 0;
 }
 
-/* Private continuation of a same-lock audit. Only the public wrapper and
- * core_next call this, after checking both ledgers without an intervening
- * write, unlock or callback. No validation result survives that transaction.
- * Keep profile, delivery, active-event and RX-order checks at this boundary. */
+int brcms_core_report_enqueue(struct brcms_c_info *wlc,
+		const struct brcms_core_report_token *token, struct sk_buff *skb)
+{
+	struct brcms_tx_runtime *r = wlc->hw->txs.runtime;
+	lockdep_assert_held(&wlc->wl->lock);
+	if (!brcms_txs_continuous_profile(wlc->hw) || !r || r->native_queue_unknown ||
+	    (!brcms_core_reports_valid(&r->reports) || !brcms_core_rx_valid(r)) ||
+	    !brcms_core_report_matches(&r->reports, token, BRCMS_REPORT_RESERVED) ||
+	    r->reports.entries[token->index].skb != skb)
+		return brcms_core_report_fault(wlc, "core report CPU enqueue mismatch");
+	return brcms_core_report_queue_reserved(wlc, token);
+}
+
+int brcms_core_report_enqueue_physical(struct brcms_c_info *wlc,
+		const struct brcms_core_report_token *token, struct sk_buff *skb,
+		const struct brcms_core_report_ref *ref)
+{
+	lockdep_assert_held(&wlc->wl->lock);
+	if (!brcms_core_report_owned(wlc->hw, token, skb, ref, BRCMS_REPORT_RESERVED))
+		return -ESTALE;
+	return brcms_core_report_queue_reserved(wlc, token);
+}
+
+/* Private to the checked head selector. Both locks remain held. */
 static int brcms_core_report_take_audited(struct brcms_c_info *wlc, struct brcms_core_report_delivery *delivery)
 {
 	struct brcms_tx_runtime *r = wlc->hw->txs.runtime;
@@ -368,18 +468,8 @@ static int brcms_core_report_take_audited(struct brcms_c_info *wlc, struct brcms
 	return 0;
 }
 
-int brcms_core_report_take(struct brcms_c_info *wlc, struct brcms_core_report_delivery *delivery)
-{
-	struct brcms_tx_runtime *r = wlc->hw->txs.runtime;
-	lockdep_assert_held(&wlc->wl->lock);
-	lockdep_assert_wiphy(wlc->wl->wiphy);
-	if (!brcms_txs_continuous_profile(wlc->hw) || !r || r->native_queue_unknown ||
-	    (!brcms_core_reports_valid(&r->reports) || !brcms_core_rx_valid(r)) || !delivery || delivery->skb || delivery->token.serial)
-		return brcms_core_report_fault(wlc, "core report delivery state invalid");
-	return brcms_core_report_take_audited(wlc, delivery);
-}
-
-int brcms_core_report_complete_batch(struct brcms_c_info *wlc, const struct brcms_core_report_token *token, bool release)
+static int brcms_core_tx_complete(struct brcms_c_info *wlc,
+		const struct brcms_core_report_token *token)
 {
 	struct brcms_tx_runtime *r = wlc->hw->txs.runtime;
 	struct brcms_core_reports *q;
@@ -392,8 +482,6 @@ int brcms_core_report_complete_batch(struct brcms_c_info *wlc, const struct brcm
 	q = &r->reports;
 	memset(&q->entries[token->index], 0, sizeof(q->entries[token->index]));
 	q->active = 0; q->used--;
-	if (release)
-		brcms_core_report_released(wlc);
 	return 0;
 }
 
@@ -402,11 +490,6 @@ void brcms_core_report_flush_released(struct brcms_c_info *wlc)
 	lockdep_assert_held(&wlc->wl->lock);
 	lockdep_assert_wiphy(wlc->wl->wiphy);
 	brcms_core_report_released(wlc);
-}
-
-int brcms_core_report_complete(struct brcms_c_info *wlc, const struct brcms_core_report_token *token)
-{
-	return brcms_core_report_complete_batch(wlc, token, true);
 }
 
 struct ieee80211_sta *brcms_core_report_sta(struct brcms_c_info *wlc,
@@ -434,7 +517,8 @@ bool brcms_core_pending(const struct brcms_hardware *hw)
 	const struct brcms_tx_runtime *r = hw->txs.runtime;
 	if (!brcms_txs_continuous_profile(hw) || !r)
 		return false;
-	return !brcms_core_rx_valid(r) || brcms_core_report_pending(hw, 0xffff, 0) ||
+	/* The wildcard query already validates both ledgers under this lock. */
+	return brcms_core_report_pending(hw, 0xffff, 0) ||
 		r->rx.queued || r->rx.active_order;
 }
 
@@ -482,7 +566,7 @@ void brcms_core_rx_enqueue(struct brcms_c_info *wlc, struct sk_buff *skb, u8 slo
 	brcms_core_schedule(wlc);
 }
 
-int brcms_core_rx_complete(struct brcms_c_info *wlc, u64 order, u32 vif_generation)
+static int brcms_core_rx_complete(struct brcms_c_info *wlc, u64 order, u32 vif_generation)
 {
 	struct brcms_tx_runtime *r = wlc->hw->txs.runtime;
 	lockdep_assert_held(&wlc->wl->lock);
@@ -498,7 +582,7 @@ int brcms_core_rx_complete(struct brcms_c_info *wlc, u64 order, u32 vif_generati
 
 /* Both FIFO heads share one enqueue order. Later RX cannot starve an older
  * TX report, and already-collected RX cannot be overtaken by later TX. */
-int brcms_core_next(struct brcms_c_info *wlc,
+static int brcms_core_next_audited(struct brcms_c_info *wlc,
 		struct brcms_core_report_delivery *tx, struct brcms_core_rx_entry *rx)
 {
 	struct brcms_tx_runtime *r = wlc->hw->txs.runtime;
@@ -506,8 +590,7 @@ int brcms_core_next(struct brcms_c_info *wlc,
 	struct brcms_core_rx_entry *received = NULL;
 	lockdep_assert_held(&wlc->wl->lock);
 	lockdep_assert_wiphy(wlc->wl->wiphy);
-	if (!r || r->native_queue_unknown || !brcms_core_reports_valid(&r->reports) ||
-	    !brcms_core_rx_valid(r) || !tx || !rx || tx->skb || tx->token.serial || rx->skb || rx->order)
+	if (!tx || !rx || tx->skb || tx->token.serial || rx->skb || rx->order)
 		return brcms_core_report_fault(wlc, "core event queue invalid");
 	if (wlc->hw->txs.in_batch || r->reports.active || r->rx.active_order)
 		return BRCMS_CORE_NONE;
@@ -540,6 +623,56 @@ int brcms_core_next(struct brcms_c_info *wlc,
 	/* Both ledgers were audited above; only read-only head/alias checks
 	 * followed while wl and wiphy remained held. */
 	return brcms_core_report_take_audited(wlc, tx) ? -EPROTO : BRCMS_CORE_TX;
+}
+
+/* Always audit after reacquiring wl->lock. Completing an ACTIVE event only
+ * clears its identity and (for TX) decrements used. This preserves both
+ * checked ledgers. Recheck after side effects, never across a callback. */
+int brcms_core_step(struct brcms_c_info *wlc, struct brcms_core_delivery *d,
+		    enum brcms_core_event previous, bool closing, bool more)
+{
+	struct brcms_tx_runtime *r = wlc->hw->txs.runtime;
+	bool checked = false;
+	int error;
+
+	lockdep_assert_held(&wlc->wl->lock);
+	lockdep_assert_wiphy(wlc->wl->wiphy);
+	if (previous == BRCMS_CORE_TX) {
+		error = brcms_core_tx_complete(wlc, &d->tx.token);
+		if (error)
+			return error;
+		d->tx_released = true;
+		checked = !brcms_ps_report_returned(wlc->wl, d->tx.token.serial,
+						   d->sta_live, d->flags);
+		d->tx = (struct brcms_core_report_delivery){0};
+	} else if (previous == BRCMS_CORE_RX) {
+		error = brcms_core_rx_complete(wlc, d->rx.order, d->rx.vif_generation);
+		if (error)
+			return error;
+		if (d->receive && wlc->cc.quarantine)
+			brcms_cc_rx_done(wlc, d->rx.cc_epoch, d->rx.cc_slot);
+		else
+			checked = true;
+		d->rx = (struct brcms_core_rx_entry){0};
+	} else if (previous != BRCMS_CORE_NONE) {
+		return brcms_core_report_fault(wlc, "invalid core delivery kind");
+	}
+	if (!more)
+		return BRCMS_CORE_NONE;
+	if (!closing) {
+		if (r && r->native_queued)
+			checked = false;
+		error = dma_native_ps_handoff(wlc->hw);
+		if (error < 0)
+			return error;
+		if (error)
+			checked = false;
+	}
+	if (!r || r->native_queue_unknown ||
+	    ((!checked || closing || wlc->wl->core_closed || !wlc->cc.adaptive || wlc->cc.scalar) &&
+	     (!brcms_core_reports_valid(&r->reports) || !brcms_core_rx_valid(r))))
+		return brcms_core_report_fault(wlc, "core event queue invalid");
+	return brcms_core_next_audited(wlc, &d->tx, &d->rx);
 }
 
 static bool raw_requested;

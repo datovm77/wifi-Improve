@@ -959,30 +959,7 @@ static void brcms_c_ucode_bsinit(struct brcms_hardware *wlc_hw)
 	brcms_c_write_mhf(wlc_hw, wlc_hw->band->mhfs);
 
 	/* do band-specific ucode IHR, SHM, and SCR inits */
-	if (D11REV_IS(wlc_hw->corerev, 17) || D11REV_IS(wlc_hw->corerev, 23)) {
-		if (BRCMS_ISNPHY(wlc_hw->band))
-			brcms_c_write_inits(wlc_hw, ucode->d11n0bsinitvals16);
-		else
-			brcms_err(wlc_hw->d11core,
-				  "%s: wl%d: unsupported phy in corerev %d\n",
-				  __func__, wlc_hw->unit,
-				  wlc_hw->corerev);
-	} else {
-		if (D11REV_IS(wlc_hw->corerev, 24)) {
-			if (BRCMS_ISLCNPHY(wlc_hw->band))
-				brcms_c_write_inits(wlc_hw,
-						    ucode->d11lcn0bsinitvals24);
-			else
-				brcms_err(wlc_hw->d11core,
-					  "%s: wl%d: unsupported phy in core rev %d\n",
-					  __func__, wlc_hw->unit,
-					  wlc_hw->corerev);
-		} else {
-			brcms_err(wlc_hw->d11core,
-				  "%s: wl%d: unsupported corerev %d\n",
-				  __func__, wlc_hw->unit, wlc_hw->corerev);
-		}
-	}
+	brcms_c_write_inits(wlc_hw, ucode->d11n0bsinitvals16);
 }
 
 static void brcms_b_core_ioctl(struct brcms_hardware *wlc_hw, u32 m, u32 v)
@@ -1423,10 +1400,6 @@ brcms_c_mhfdef(struct brcms_c_info *wlc, u16 *mhfs, u16 mhf2_init)
 	if (wlc_hw->boardflags & BFL_NOPLLDOWN)
 		mhfs[MHF1] |= MHF1_FORCEFASTCLK;
 
-	if (BRCMS_ISNPHY(wlc_hw->band) && NREV_LT(wlc_hw->band->phyrev, 2)) {
-		mhfs[MHF2] |= MHF2_NPHY40MHZ_WAR;
-		mhfs[MHF1] |= MHF1_IQSWAP_WAR;
-	}
 }
 
 static uint
@@ -2000,9 +1973,6 @@ static void brcms_upd_ofdm_pctl1_table(struct brcms_hardware *wlc_hw)
 	u16 pctl1;
 	uint i;
 
-	if (!BRCMS_PHY_11N_CAP(wlc_hw->band))
-		return;
-
 	/* walk the phy rate table and update the entries */
 	for (i = 0; i < ARRAY_SIZE(rates); i++) {
 		rate = rates[i];
@@ -2084,8 +2054,6 @@ void brcms_b_core_phypll_reset(struct brcms_hardware *wlc_hw)
 void brcms_b_phyclk_fgc(struct brcms_hardware *wlc_hw, bool clk)
 {
 	/* support(necessary for NPHY and HYPHY) only */
-	if (!BRCMS_ISNPHY(wlc_hw->band))
-		return;
 
 	if (ON == clk)
 		brcms_b_core_ioctl(wlc_hw, SICF_FGC, SICF_FGC);
@@ -2115,24 +2083,9 @@ void brcms_b_phy_reset(struct brcms_hardware *wlc_hw)
 	phy_bw_clkbits = wlc_phy_clk_bwbits(wlc_hw->band->pi);
 
 	/* Specific reset sequence required for NPHY rev 3 and 4 */
-	if (BRCMS_ISNPHY(wlc_hw->band) && NREV_GE(wlc_hw->band->phyrev, 3) &&
-	    NREV_LE(wlc_hw->band->phyrev, 4)) {
-		/* Set the PHY bandwidth */
-		brcms_b_core_ioctl(wlc_hw, SICF_BWMASK, phy_bw_clkbits);
-
-		udelay(1);
-
-		/* Perform a soft reset of the PHY PLL */
-		brcms_b_core_phypll_reset(wlc_hw);
-
-		/* reset the PHY */
-		brcms_b_core_ioctl(wlc_hw, (SICF_PRST | SICF_PCLKE),
-				   (SICF_PRST | SICF_PCLKE));
-	} else {
-		brcms_b_core_ioctl(wlc_hw,
-				   (SICF_PRST | SICF_PCLKE | SICF_BWMASK),
-				   (SICF_PRST | SICF_PCLKE | phy_bw_clkbits));
-	}
+	brcms_b_core_ioctl(wlc_hw,
+			   (SICF_PRST | SICF_PCLKE | SICF_BWMASK),
+			   (SICF_PRST | SICF_PCLKE | phy_bw_clkbits));
 
 	udelay(2);
 	brcms_b_core_phy_clk(wlc_hw, ON);
@@ -2279,8 +2232,7 @@ static bool brcms_b_radio_read_hwdisabled(struct brcms_hardware *wlc_hw)
 		 * accesses phyreg throughput mac. This can be skipped since
 		 * only mac reg is accessed below
 		 */
-		if (D11REV_GE(wlc_hw->corerev, 18))
-			flags |= SICF_PCLKE;
+		flags |= SICF_PCLKE;
 
 		/*
 		 * TODO: test suspend/resume
@@ -2399,8 +2351,7 @@ int brcms_b_corereset(struct brcms_hardware *wlc_hw, u32 flags)
 	 * phyreg throughput mac, AND phy_reset is skipped at early stage when
 	 * band->pi is invalid. need to enable PHY CLK
 	 */
-	if (D11REV_GE(wlc_hw->corerev, 18))
-		flags |= SICF_PCLKE;
+	flags |= SICF_PCLKE;
 
 	/*
 	 * reset the core
@@ -2508,33 +2459,6 @@ static void brcms_b_corerev_fifofixup(struct brcms_hardware *wlc_hw)
  * For spur off: 120MHz -> 2^26/120    = 559240.5
  *  - 559241 = 0x88889 => tsf_clk_frac_h = 0x8, tsf_clk_frac_l = 0x8889
  */
-
-void brcms_b_switch_macfreq(struct brcms_hardware *wlc_hw, u8 spurmode)
-{
-	struct bcma_device *core = wlc_hw->d11core;
-
-	if ((ai_get_chip_id(wlc_hw->sih) == BCMA_CHIP_ID_BCM43224) ||
-	    (ai_get_chip_id(wlc_hw->sih) == BCMA_CHIP_ID_BCM43225)) {
-		if (spurmode == WL_SPURAVOID_ON2) {	/* 126Mhz */
-			bcma_write16(core, D11REGOFFS(tsf_clk_frac_l), 0x2082);
-			bcma_write16(core, D11REGOFFS(tsf_clk_frac_h), 0x8);
-		} else if (spurmode == WL_SPURAVOID_ON1) {	/* 123Mhz */
-			bcma_write16(core, D11REGOFFS(tsf_clk_frac_l), 0x5341);
-			bcma_write16(core, D11REGOFFS(tsf_clk_frac_h), 0x8);
-		} else {	/* 120Mhz */
-			bcma_write16(core, D11REGOFFS(tsf_clk_frac_l), 0x8889);
-			bcma_write16(core, D11REGOFFS(tsf_clk_frac_h), 0x8);
-		}
-	} else if (BRCMS_ISLCNPHY(wlc_hw->band)) {
-		if (spurmode == WL_SPURAVOID_ON1) {	/* 82Mhz */
-			bcma_write16(core, D11REGOFFS(tsf_clk_frac_l), 0x7CE0);
-			bcma_write16(core, D11REGOFFS(tsf_clk_frac_h), 0xC);
-		} else {	/* 80Mhz */
-			bcma_write16(core, D11REGOFFS(tsf_clk_frac_l), 0xCCCD);
-			bcma_write16(core, D11REGOFFS(tsf_clk_frac_h), 0xC);
-		}
-	}
-}
 
 void brcms_c_start_station(struct brcms_c_info *wlc, u8 *addr)
 {
@@ -2651,26 +2575,9 @@ static void brcms_ucode_download(struct brcms_hardware *wlc_hw)
 	if (wlc_hw->ucode_loaded)
 		return;
 
-	if (D11REV_IS(wlc_hw->corerev, 17) || D11REV_IS(wlc_hw->corerev, 23)) {
-		if (BRCMS_ISNPHY(wlc_hw->band)) {
-			brcms_ucode_write(wlc_hw, ucode->bcm43xx_16_mimo,
-					  ucode->bcm43xx_16_mimosz);
-			wlc_hw->ucode_loaded = true;
-		} else
-			brcms_err(wlc_hw->d11core,
-				  "%s: wl%d: unsupported phy in corerev %d\n",
-				  __func__, wlc_hw->unit, wlc_hw->corerev);
-	} else if (D11REV_IS(wlc_hw->corerev, 24)) {
-		if (BRCMS_ISLCNPHY(wlc_hw->band)) {
-			brcms_ucode_write(wlc_hw, ucode->bcm43xx_24_lcn,
-					  ucode->bcm43xx_24_lcnsz);
-			wlc_hw->ucode_loaded = true;
-		} else {
-			brcms_err(wlc_hw->d11core,
-				  "%s: wl%d: unsupported phy in corerev %d\n",
-				  __func__, wlc_hw->unit, wlc_hw->corerev);
-		}
-	}
+	brcms_ucode_write(wlc_hw, ucode->bcm43xx_16_mimo,
+			  ucode->bcm43xx_16_mimosz);
+	wlc_hw->ucode_loaded = true;
 }
 
 void brcms_b_txant_set(struct brcms_hardware *wlc_hw, u16 phytxant)
@@ -2683,11 +2590,6 @@ void brcms_b_txant_set(struct brcms_hardware *wlc_hw, u16 phytxant)
 		return;
 	brcms_c_ucode_txant_set(wlc_hw);
 
-}
-
-u16 brcms_b_get_txant(struct brcms_hardware *wlc_hw)
-{
-	return (u16) wlc_hw->wlc->stf->txant;
 }
 
 void brcms_b_antsel_type_set(struct brcms_hardware *wlc_hw, u8 antsel_type)
@@ -2828,13 +2730,11 @@ static void brcms_b_tx_fifo_suspend(struct brcms_hardware *wlc_hw,
 		 * underflow which may result in mismatch between ucode and
 		 * driver so suspend the mac before suspending the FIFO
 		 */
-		if (BRCMS_PHY_11N_CAP(wlc_hw->band))
-			brcms_c_suspend_mac_and_wait(wlc_hw->wlc);
+		brcms_c_suspend_mac_and_wait(wlc_hw->wlc);
 
 		dma_txsuspend(wlc_hw->di[tx_fifo]);
 
-		if (BRCMS_PHY_11N_CAP(wlc_hw->band))
-			brcms_c_enable_mac(wlc_hw->wlc);
+		brcms_c_enable_mac(wlc_hw->wlc);
 	}
 }
 
@@ -3491,14 +3391,32 @@ static void cc_reset_load(struct brcms_ccmp *c, unsigned long now)
 		c->scalar = true;
 }
 
+/* D is the normal policy. L retains the original thresholds for a paired
+ * measurement on the same boot. Neither mode changes keys or ownership. */
+static void cc_load_mode(struct brcms_ccmp *c, u8 mode, unsigned long now)
+{
+	c->legacy_load = mode == 'L';
+	c->adaptive = mode == 'D' || c->legacy_load;
+	c->scalar = mode != 'F';
+	cc_reset_load(c, now);
+}
+
 static void cc_load(struct brcms_ccmp *c, unsigned long now)
 {
 	unsigned long dt = now - c->tick;
 	u64 down, up, unit;
 	bool scalar;
 
-	if (!c->adaptive || !c->rx_on || dt < msecs_to_jiffies(80))
+	if (!c->adaptive || !c->rx_on || dt < msecs_to_jiffies(40))
 		return;
+	/* 80 Mbps over 80 ms = 800000 bytes in one direction. */
+	if (dt < msecs_to_jiffies(80) &&
+	    (c->legacy_load || (c->up < 800000 && c->down < 800000)))
+		return;
+	c->load_windows++;
+	c->load_down = c->down;
+	c->load_up = c->up;
+	c->load_ms = jiffies_to_msecs(dt);
 	down = (u64)c->down * HZ;
 	up = (u64)c->up * HZ;
 	unit = 125000ULL * min_t(unsigned long, dt, HZ);
@@ -3506,9 +3424,9 @@ static void cc_load(struct brcms_ccmp *c, unsigned long now)
 		c->download = false;
 		scalar = true;
 	} else {
-		if (down >= 80 * unit && down > 2 * up)
+		if (down >= 80 * unit && (c->legacy_load ? down > 2 * up : up < 8 * unit))
 			c->download = true;
-		else if ((down < 60 * unit && c->dip) ||
+		else if ((!c->legacy_load && up >= 16 * unit) || (down < 60 * unit && c->dip) ||
 			 (up >= 8 * unit && down < up + up / 2))
 			c->download = false;
 		c->dip = c->download && down < 60 * unit;
@@ -3869,12 +3787,19 @@ static int cc_show(struct seq_file *seq, void *unused)
 	spin_lock_bh(&w->wl->lock);
 	c = w->cc;
 	spin_unlock_bh(&w->wl->lock);
-	seq_printf(seq, "{\"ready\":%u,\"armed\":%u,\"slot\":%u,\"used\":%u,"
-		"\"rx_on\":%u,\"tx\":%llu,\"rx\":%llu,\"reject\":%llu,"
-		"\"retire\":%llu,\"wiped\":%llu,\"max_batch\":%u,\"large_batches\":%llu,\"sw\":%u,\"sw_tx\":%llu,\"sw_rx\":%llu,\"sw_fail\":%llu,\"quarantine\":%llu,\"reused\":%u,\"fences\":%u,\"blocked\":%u,\"scalar\":%u,\"revoked\":%llu,\"closed_retry\":%llu,\"adaptive\":%u,\"download\":%u,\"changes\":%llu,\"merged\":%llu}\n",
-		c.ready, c.armed, c.slot, c.used, c.rx_on, c.tx, c.rx, c.reject, c.retire, c.wiped,
-		c.max_batch, c.large_batches, c.sw, c.sw_tx, c.sw_rx, c.sw_fail,
-		c.quarantine, c.reused, c.fences, c.blocked, c.scalar, c.revoked, c.closed_retry, c.adaptive, c.download, c.changes, c.merged);
+	seq_printf(seq, "{\"ready\":%u,\"armed\":%u,\"slot\":%u,\"used\":%u,\"rx_on\":%u,\"tx\":%llu,"
+		   "\"rx\":%llu,\"reject\":%llu,\"retire\":%llu,\"wiped\":%llu,\"max_batch\":%u,"
+		   "\"large_batches\":%llu,\"sw\":%u,\"sw_tx\":%llu,\"sw_rx\":%llu,"
+		   "\"sw_fail\":%llu,\"quarantine\":%llu,\"reused\":%u,\"fences\":%u,"
+		   "\"blocked\":%u,\"scalar\":%u,\"revoked\":%llu,\"closed_retry\":%llu,"
+		   "\"adaptive\":%u,\"download\":%u,\"changes\":%llu,\"merged\":%llu,"
+		   "\"forwarded\":%llu,\"legacy_load\":%u,\"load_windows\":%llu,\"load_up\":%u,"
+		   "\"load_down\":%u,\"load_ms\":%u}\n",
+		   c.ready, c.armed, c.slot, c.used, c.rx_on, c.tx, c.rx, c.reject, c.retire,
+		   c.wiped, c.max_batch, c.large_batches, c.sw, c.sw_tx, c.sw_rx, c.sw_fail,
+		   c.quarantine, c.reused, c.fences, c.blocked, c.scalar, c.revoked,
+		   c.closed_retry, c.adaptive, c.download, c.changes, c.merged, c.forwarded,
+		   c.legacy_load, c.load_windows, c.load_up, c.load_down, c.load_ms);
 	return 0;
 }
 
@@ -3890,14 +3815,12 @@ static ssize_t cc_write(struct file *file, const char __user *buf, size_t len, l
 	u8 arg[1 + ETH_ALEN];
 	if (!capable(CAP_SYS_ADMIN) || len != sizeof(arg) ||
 	    copy_from_user(arg, buf, len) || (arg[0] != 'A' && arg[0] != 'S' && arg[0] != 'V' &&
-	     arg[0] != 'F' && arg[0] != 'O' && arg[0] != 'D') ||
+	     arg[0] != 'F' && arg[0] != 'O' && arg[0] != 'D' && arg[0] != 'L') ||
 	    !is_valid_ether_addr(arg+1) || !ether_addr_equal(w->cc.addr, arg+1))
 		return -EINVAL;
 	spin_lock_bh(&w->wl->lock);
-	if (arg[0] == 'F' || arg[0] == 'O' || arg[0] == 'D') {
-		w->cc.adaptive = arg[0] == 'D';
-		w->cc.scalar = arg[0] != 'F';
-		cc_reset_load(&w->cc, jiffies);
+	if (arg[0] == 'F' || arg[0] == 'O' || arg[0] == 'D' || arg[0] == 'L') {
+		cc_load_mode(&w->cc, arg[0], jiffies);
 	} else {
 		w->cc.armed = arg[0] != 'S';
 		w->cc.want_sw = arg[0] == 'V';
@@ -4166,24 +4089,7 @@ static int brcms_b_coreinit(struct brcms_c_info *wlc,
 
 	bcma_aread32(core, BCMA_IOST);
 
-	if (D11REV_IS(wlc_hw->corerev, 17) || D11REV_IS(wlc_hw->corerev, 23)) {
-		if (BRCMS_ISNPHY(wlc_hw->band))
-			brcms_c_write_inits(wlc_hw, ucode->d11n0initvals16);
-		else
-			brcms_err(core, "%s: wl%d: unsupported phy in corerev"
-				  " %d\n", __func__, wlc_hw->unit,
-				  wlc_hw->corerev);
-	} else if (D11REV_IS(wlc_hw->corerev, 24)) {
-		if (BRCMS_ISLCNPHY(wlc_hw->band))
-			brcms_c_write_inits(wlc_hw, ucode->d11lcn0initvals24);
-		else
-			brcms_err(core, "%s: wl%d: unsupported phy in corerev"
-				  " %d\n", __func__, wlc_hw->unit,
-				  wlc_hw->corerev);
-	} else {
-		brcms_err(core, "%s: wl%d: unsupported corerev %d\n",
-			  __func__, wlc_hw->unit, wlc_hw->corerev);
-	}
+	brcms_c_write_inits(wlc_hw, ucode->d11n0initvals16);
 
 	/* For old ucode, txfifo sizes needs to be modified(increased) */
 	if (fifosz_fixup)
@@ -4582,9 +4488,8 @@ static void brcms_c_ucode_mac_upd(struct brcms_c_info *wlc)
 			 * test routines should write it down, not expect the
 			 * inits to populate a bogus beacon.
 			 */
-			if (BRCMS_PHY_11N_CAP(wlc->band))
-				brcms_b_write_shm(wlc->hw,
-						M_BCN_TXTSF_OFFSET, 0);
+			brcms_b_write_shm(wlc->hw,
+					M_BCN_TXTSF_OFFSET, 0);
 		}
 	} else {
 		/* disable an active IBSS if we are not on the home channel */
@@ -4630,15 +4535,10 @@ brcms_c_rateset_get_hwrs(struct brcms_c_info *wlc)
 {
 	const struct brcms_c_rateset *rs_dflt;
 
-	if (BRCMS_PHY_11N_CAP(wlc->band)) {
-		if (wlc->band->bandtype == BRCM_BAND_5G)
-			rs_dflt = &ofdm_mimo_rates;
-		else
-			rs_dflt = &cck_ofdm_mimo_rates;
-	} else if (wlc->band->gmode)
-		rs_dflt = &cck_ofdm_rates;
+	if (wlc->band->bandtype == BRCM_BAND_5G)
+		rs_dflt = &ofdm_mimo_rates;
 	else
-		rs_dflt = &cck_rates;
+		rs_dflt = &cck_ofdm_mimo_rates;
 
 	return rs_dflt;
 }
@@ -4943,8 +4843,7 @@ void brcms_c_beacon_phytxctl_txant_upd(struct brcms_c_info *wlc,
 	u16 mask = PHY_TXC_ANT_MASK | 0x0003;
 
 	/* for non-siso rates or default setting, use the available chains */
-	if (BRCMS_PHY_11N_CAP(wlc->band))
-		phytxant = brcms_c_stf_phytxchain_sel(wlc, bcn_rspec);
+	phytxant = brcms_c_stf_phytxchain_sel(wlc, bcn_rspec);
 
 	phyctl = brcms_b_read_shm(wlc->hw, M_BCN_PCTLWD);
 	phyctl = (phyctl & ~mask) | phytxant |
@@ -7331,16 +7230,12 @@ static u16 brcms_c_phytxctl1_calc(struct brcms_c_info *wlc, u32 rspec)
 	u16 phyctl1 = 0;
 	u16 bw;
 
-	if (BRCMS_ISLCNPHY(wlc->band)) {
+	bw = rspec_get_bw(rspec);
+	/* 10Mhz is not supported yet */
+	if (bw < PHY_TXC1_BW_20MHZ) {
+		brcms_err(wlc->hw->d11core, "phytxctl1_calc: bw %d is "
+			  "not supported yet, set to 20L\n", bw);
 		bw = PHY_TXC1_BW_20MHZ;
-	} else {
-		bw = rspec_get_bw(rspec);
-		/* 10Mhz is not supported yet */
-		if (bw < PHY_TXC1_BW_20MHZ) {
-			brcms_err(wlc->hw->d11core, "phytxctl1_calc: bw %d is "
-				  "not supported yet, set to 20L\n", bw);
-			bw = PHY_TXC1_BW_20MHZ;
-		}
 	}
 
 	if (is_mcs_rate(rspec)) {
@@ -7938,7 +7833,7 @@ brcms_c_d11hdrs_mac80211(struct brcms_c_info *wlc, struct ieee80211_hw *hw,
 	txh->PhyTxControlWord = cpu_to_le16(phyctl);
 
 	/* PhyTxControlWord_1 */
-	if (BRCMS_PHY_11N_CAP(wlc->band)) {
+	{
 		u16 phyctl1 = 0;
 
 		phyctl1 = brcms_c_phytxctl1_calc(wlc, rspec[0]);
@@ -8397,7 +8292,7 @@ int brcms_c_cont_prepare_single(struct brcms_c_info *wlc,
 		peer->scb.flags &= ~SCB_IS40;
 	brcms_c_d11hdrs_mac80211(wlc, hw, skb, &peer->scb,
 				0, 1, TX_AC_BE_FIFO, 0, peer40);
-	m->format = BRCMS_CONT_SINGLE_READY;
+	brcms_cont_single_built_locked(wlc, m);
 	txh = (void *)skb->data;
 	plcp = skb->data + D11_TXH_LEN;
 	if (skb->len != D11_TXH_LEN + D11_PHY_HDR_LEN + m->mpdu_len ||
@@ -8610,24 +8505,22 @@ brcms_c_rspec_to_rts_rspec(struct brcms_c_info *wlc, u32 rspec,
 		 */
 		rts_rspec = brcms_basic_rate(wlc, rspec);
 
-	if (BRCMS_PHY_11N_CAP(wlc->band)) {
-		/* set rts txbw to correct side band */
-		rts_rspec &= ~RSPEC_BW_MASK;
+	/* set rts txbw to correct side band */
+	rts_rspec &= ~RSPEC_BW_MASK;
 
-		/*
-		 * if rspec/rspec_fallback is 40MHz, then send RTS on both
-		 * 20MHz channel (DUP), otherwise send RTS on control channel
-		 */
-		if (rspec_is40mhz(rspec) && !is_cck_rate(rts_rspec))
-			rts_rspec |= (PHY_TXC1_BW_40MHZ_DUP << RSPEC_BW_SHIFT);
-		else
-			rts_rspec |= (mimo_ctlchbw << RSPEC_BW_SHIFT);
+	/*
+	 * if rspec/rspec_fallback is 40MHz, then send RTS on both
+	 * 20MHz channel (DUP), otherwise send RTS on control channel
+	 */
+	if (rspec_is40mhz(rspec) && !is_cck_rate(rts_rspec))
+		rts_rspec |= (PHY_TXC1_BW_40MHZ_DUP << RSPEC_BW_SHIFT);
+	else
+		rts_rspec |= (mimo_ctlchbw << RSPEC_BW_SHIFT);
 
-		/* pick siso/cdd as default for ofdm */
-		if (is_ofdm_rate(rts_rspec)) {
-			rts_rspec &= ~RSPEC_STF_MASK;
-			rts_rspec |= (wlc->stf->ss_opmode << RSPEC_STF_SHIFT);
-		}
+	/* pick siso/cdd as default for ofdm */
+	if (is_ofdm_rate(rts_rspec)) {
+		rts_rspec &= ~RSPEC_STF_MASK;
+		rts_rspec |= (wlc->stf->ss_opmode << RSPEC_STF_SHIFT);
 	}
 	return rts_rspec;
 }
@@ -9414,6 +9307,10 @@ brcms_b_recv(struct brcms_hardware *wlc_hw, uint fifo, bool bound)
 	uint bound_limit = bound ? RXBND : -1;
 	bool morepending = false;
 	bool measure = bound && brcms_rx_gather_target(wlc_hw);
+	unsigned int completed = 0;
+	struct brcms_ccmp *cc = &wlc_hw->wlc->cc;
+	unsigned int *batch = bound && cc->ready && cc->rx_on && !cc->scalar ?
+		&completed : NULL;
 
 	if (measure)
 		bound_limit = experimental_43224_rx_gather_budget;
@@ -9426,7 +9323,7 @@ brcms_b_recv(struct brcms_hardware *wlc_hw, uint fifo, bool bound)
 		if (n >= bound_limit)
 			break;
 
-		morepending = dma_rx(wlc_hw->di[fifo], &recv_frames);
+		morepending = dma_rx(wlc_hw->di[fifo], &recv_frames, batch);
 		n++;
 	} while (morepending);
 
@@ -9452,7 +9349,7 @@ brcms_b_recv(struct brcms_hardware *wlc_hw, uint fifo, bool bound)
 		struct d11rxhdr_le *rxh_le;
 		struct d11rxhdr *rxh;
 
-		skb_unlink(p, &recv_frames);
+		__skb_unlink(p, &recv_frames);
 		rxh_le = (struct d11rxhdr_le *)p->data;
 		rxh = (struct d11rxhdr *)p->data;
 
@@ -9795,13 +9692,11 @@ brcms_c_attach(struct brcms_info *wl, struct bcma_device *core, uint unit,
 		}
 
 		/* init _n_enab supported mode */
-		if (BRCMS_PHY_11N_CAP(wlc->band)) {
-			pub->_n_enab = SUPPORT_11N;
-			brcms_c_protection_upd(wlc, BRCMS_PROT_N_USER,
-						   ((pub->_n_enab ==
-						     SUPPORT_11N) ? WL_11N_2x2 :
-						    WL_11N_3x3));
-		}
+		pub->_n_enab = SUPPORT_11N;
+		brcms_c_protection_upd(wlc, BRCMS_PROT_N_USER,
+					   ((pub->_n_enab ==
+					     SUPPORT_11N) ? WL_11N_2x2 :
+					    WL_11N_3x3));
 
 		/* init per-band default rateset, depend on band->gmode */
 		brcms_default_rateset(wlc, &wlc->band->defrateset);
@@ -9857,9 +9752,6 @@ brcms_c_attach(struct brcms_info *wl, struct bcma_device *core, uint unit,
 
 	/* Set default values of SGI */
 	if (BRCMS_SGI_CAP_PHY(wlc)) {
-		brcms_c_ht_update_sgi_rx(wlc, (BRCMS_N_SGI_20 |
-					       BRCMS_N_SGI_40));
-	} else if (BRCMS_ISSSLPNPHY(wlc->band)) {
 		brcms_c_ht_update_sgi_rx(wlc, (BRCMS_N_SGI_20 |
 					       BRCMS_N_SGI_40));
 	} else {

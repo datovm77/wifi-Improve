@@ -42,13 +42,6 @@ struct ieee80211_sta;
 #define BRCMS_20_MHZ	20	/* 20Mhz nphy channel bandwidth */
 #define BRCMS_40_MHZ	40	/* 40Mhz nphy channel bandwidth */
 
-#define	BRCMS_RSSI_MINVAL	-200	/* Low value, e.g. for forcing roam */
-#define	BRCMS_RSSI_NO_SIGNAL	-91	/* NDIS RSSI link quality cutoffs */
-#define	BRCMS_RSSI_VERY_LOW	-80	/* Very low quality cutoffs */
-#define	BRCMS_RSSI_LOW		-70	/* Low quality cutoffs */
-#define	BRCMS_RSSI_GOOD		-68	/* Good quality cutoffs */
-#define	BRCMS_RSSI_VERY_GOOD	-58	/* Very good quality cutoffs */
-#define	BRCMS_RSSI_EXCELLENT	-57	/* Excellent quality cutoffs */
 
 /* a large TX Power as an init value to factor out of min() calculations,
  * keep low enough to fit in an s8, units are .25 dBm
@@ -74,7 +67,6 @@ struct ieee80211_sta;
 /* Tx on antenna 1, "legacy term Aux" */
 #define ANT_TX_FORCE_1		1
 /* Tx on phy's last good Rx antenna */
-#define ANT_TX_LAST_RX		3
 /* driver's default tx antenna setting */
 #define ANT_TX_DEF		3
 
@@ -92,7 +84,6 @@ struct ieee80211_sta;
 /* default bitmap of rx chains for nphy */
 #define RXCHAIN_DEF_HTPHY	0x7
 /* no antenna switch */
-#define ANTSWITCH_NONE		0
 /* antenna switch on 4321CB2, 2of3 */
 #define ANTSWITCH_TYPE_1	1
 /* antenna switch on 4321MPCI, 2of3 */
@@ -137,8 +128,6 @@ struct brcms_bss_info {
 	struct brcms_c_rateset rateset;	/* supported rates */
 };
 
-#define MAC80211_PROMISC_BCNS	(1 << 0)
-#define MAC80211_SCAN		(1 << 1)
 
 /*
  * Public portion of common driver state structure.
@@ -195,7 +184,6 @@ enum wlc_par_id {
 #define ENAB_1x1	0x01
 #define ENAB_2x2	0x02
 #define ENAB_3x3	0x04
-#define ENAB_4x4	0x08
 #define SUPPORT_11N	(ENAB_1x1|ENAB_2x2)
 #define SUPPORT_HT	(ENAB_1x1|ENAB_2x2|ENAB_3x3)
 
@@ -253,7 +241,6 @@ enum wlc_par_id {
 #define GMODE_B_DEFERRED	3
 #define GMODE_PERFORMANCE	4
 #define GMODE_LRS		5
-#define GMODE_MAX		6
 
 /* MCS values greater than this enable multiple streams */
 #define HIGHEST_SINGLE_STREAM_MCS	7

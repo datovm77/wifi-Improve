@@ -55,19 +55,13 @@
 /* transmit channel control */
 #define	D64_XC_XE		0x00000001	/* transmit enable */
 #define	D64_XC_SE		0x00000002	/* transmit suspend request */
-#define	D64_XC_LE		0x00000004	/* loopback enable */
-#define	D64_XC_FL		0x00000010	/* flush request */
 #define	D64_XC_PD		0x00000800	/* parity check disable */
 #define	D64_XC_AE		0x00030000	/* address extension bits */
 #define	D64_XC_AE_SHIFT		16
 
-/* transmit descriptor table pointer */
-#define	D64_XP_LD_MASK		0x00000fff	/* last valid descriptor */
-
 /* transmit channel status */
 #define	D64_XS0_CD_MASK		0x00001fff	/* current descriptor pointer */
 #define	D64_XS0_XS_MASK		0xf0000000	/* transmit state */
-#define	D64_XS0_XS_SHIFT		28
 #define	D64_XS0_XS_DISABLED	0x00000000	/* disabled */
 #define	D64_XS0_XS_ACTIVE	0x10000000	/* active */
 #define	D64_XS0_XS_IDLE		0x20000000	/* idle wait */
@@ -75,14 +69,6 @@
 #define	D64_XS0_XS_SUSP		0x40000000	/* suspend pending */
 
 #define	D64_XS1_AD_MASK		0x00001fff	/* active descriptor */
-#define	D64_XS1_XE_MASK		0xf0000000	/* transmit errors */
-#define	D64_XS1_XE_SHIFT		28
-#define	D64_XS1_XE_NOERR	0x00000000	/* no error */
-#define	D64_XS1_XE_DPE		0x10000000	/* descriptor protocol error */
-#define	D64_XS1_XE_DFU		0x20000000	/* data fifo underrun */
-#define	D64_XS1_XE_DTE		0x30000000	/* data transfer error */
-#define	D64_XS1_XE_DESRE	0x40000000	/* descriptor read error */
-#define	D64_XS1_XE_COREE	0x50000000	/* core error */
 
 /* receive channel control */
 /* receive enable */
@@ -90,10 +76,6 @@
 /* receive frame offset */
 #define	D64_RC_RO_MASK		0x000000fe
 #define	D64_RC_RO_SHIFT		1
-/* direct fifo receive (pio) mode */
-#define	D64_RC_FM		0x00000100
-/* separate rx header descriptor enable */
-#define	D64_RC_SH		0x00000200
 /* overflow continue */
 #define	D64_RC_OC		0x00000400
 /* parity check disable */
@@ -112,46 +94,13 @@
 /* Unframed Rx/Tx data */
 #define DMA_CTRL_UNFRAMED	(1 << 3)
 
-/* receive descriptor table pointer */
-#define	D64_RP_LD_MASK		0x00000fff	/* last valid descriptor */
-
 /* receive channel status */
 #define	D64_RS0_CD_MASK		0x00001fff	/* current descriptor pointer */
 #define	D64_RS0_RS_MASK		0xf0000000	/* receive state */
-#define	D64_RS0_RS_SHIFT		28
 #define	D64_RS0_RS_DISABLED	0x00000000	/* disabled */
 #define	D64_RS0_RS_ACTIVE	0x10000000	/* active */
-#define	D64_RS0_RS_IDLE		0x20000000	/* idle wait */
-#define	D64_RS0_RS_STOPPED	0x30000000	/* stopped */
 #define	D64_RS0_RS_SUSP		0x40000000	/* suspend pending */
 
-#define	D64_RS1_AD_MASK		0x0001ffff	/* active descriptor */
-#define	D64_RS1_RE_MASK		0xf0000000	/* receive errors */
-#define	D64_RS1_RE_SHIFT		28
-#define	D64_RS1_RE_NOERR	0x00000000	/* no error */
-#define	D64_RS1_RE_DPO		0x10000000	/* descriptor protocol error */
-#define	D64_RS1_RE_DFU		0x20000000	/* data fifo overflow */
-#define	D64_RS1_RE_DTE		0x30000000	/* data transfer error */
-#define	D64_RS1_RE_DESRE	0x40000000	/* descriptor read error */
-#define	D64_RS1_RE_COREE	0x50000000	/* core error */
-
-/* fifoaddr */
-#define	D64_FA_OFF_MASK		0xffff	/* offset */
-#define	D64_FA_SEL_MASK		0xf0000	/* select */
-#define	D64_FA_SEL_SHIFT	16
-#define	D64_FA_SEL_XDD		0x00000	/* transmit dma data */
-#define	D64_FA_SEL_XDP		0x10000	/* transmit dma pointers */
-#define	D64_FA_SEL_RDD		0x40000	/* receive dma data */
-#define	D64_FA_SEL_RDP		0x50000	/* receive dma pointers */
-#define	D64_FA_SEL_XFD		0x80000	/* transmit fifo data */
-#define	D64_FA_SEL_XFP		0x90000	/* transmit fifo pointers */
-#define	D64_FA_SEL_RFD		0xc0000	/* receive fifo data */
-#define	D64_FA_SEL_RFP		0xd0000	/* receive fifo pointers */
-#define	D64_FA_SEL_RSD		0xe0000	/* receive frame status data */
-#define	D64_FA_SEL_RSP		0xf0000	/* receive frame status pointers */
-
-/* descriptor control flags 1 */
-#define D64_CTRL_COREFLAGS	0x0ff00000	/* core specific flags */
 #define	D64_CTRL1_EOT		((u32)1 << 28)	/* end of descriptor table */
 #define	D64_CTRL1_IOC		((u32)1 << 29)	/* interrupt on completion */
 #define	D64_CTRL1_EOF		((u32)1 << 30)	/* end of frame */
@@ -165,14 +114,6 @@
 #define	D64_CTRL2_AE_SHIFT	16
 /* parity bit */
 #define D64_CTRL2_PARITY	0x00040000
-
-/* control flags in the range [27:20] are core-specific and not defined here */
-#define	D64_CTRL_CORE_MASK	0x0ff00000
-
-#define D64_RX_FRM_STS_LEN	0x0000ffff	/* frame length mask */
-#define D64_RX_FRM_STS_OVFL	0x00800000	/* RxOverFlow */
-#define D64_RX_FRM_STS_DSCRCNT	0x0f000000  /* no. of descriptors used - 1 */
-#define D64_RX_FRM_STS_DATATYPE	0xf0000000	/* core-dependent data type */
 
 /*
  * packet headroom necessary to accommodate the largest header
@@ -194,8 +135,6 @@
 #define	PCI32ADDR_HIGH		0xc0000000	/* address[31:30] */
 #define	PCI32ADDR_HIGH_SHIFT	30	/* address[31:30] */
 
-#define	PCI64ADDR_HIGH		0x80000000	/* address[63] */
-#define	PCI64ADDR_HIGH_SHIFT	31	/* address[63] */
 
 /*
  * DMA Descriptor
@@ -1207,9 +1146,34 @@ int dma_rxinit(struct dma_pub *pub)
     return 0;
 }
 
-static struct sk_buff *dma64_getnextrxp(struct dma_info *di, bool forceall)
+/* The hardware cursor excludes the descriptor it points at. Entries
+ * before it cannot be posted again until this locked gather ends. */
+static unsigned int dma_rx_completed(struct dma_info *di)
 {
-	uint i, curr;
+	u32 raw = bcma_read32(di->core, DMA64RXREGOFFS(di, status0));
+	unsigned int curr, available;
+
+	if (raw == U32_MAX || (raw & D64_RS0_RS_MASK) < D64_RS0_RS_ACTIVE ||
+	    (raw & D64_RS0_RS_MASK) > D64_RS0_RS_SUSP)
+		goto fault;
+	raw = ((raw & D64_RS0_CD_MASK) - di->rcvptrbase) & D64_RS0_CD_MASK;
+	if (raw % sizeof(struct dma64desc))
+		goto fault;
+	curr = B2I(raw, struct dma64desc);
+	available = nrxdactive(di, di->rxin, curr);
+	if (curr >= di->nrxd || available > nrxdactive(di, di->rxin, di->rxout))
+		goto fault;
+	return available;
+
+fault:
+	dma_fail(di, &di->rx_fence, -EIO);
+	return 0;
+}
+
+static struct sk_buff *dma64_getnextrxp(struct dma_info *di, bool forceall,
+					 unsigned int *completed)
+{
+	uint i;
 	struct sk_buff *rxp;
 	dma_addr_t pa;
 
@@ -1222,25 +1186,19 @@ static struct sk_buff *dma64_getnextrxp(struct dma_info *di, bool forceall)
 	if (i == di->rxout)
 		return NULL;
 
-    curr = di->rxout;
-    if (!forceall) {
-        u32 raw = bcma_read32(di->core, DMA64RXREGOFFS(di, status0));
-        if (raw == U32_MAX || ((raw & D64_RS0_RS_MASK) < D64_RS0_RS_ACTIVE ||
-            (raw & D64_RS0_RS_MASK) > D64_RS0_RS_SUSP)) {
-            dma_fail(di, &di->rx_fence, -EIO);
-            return NULL;
-        }
-        curr = B2I(((raw & D64_RS0_CD_MASK) - di->rcvptrbase) &
-                   D64_RS0_CD_MASK, struct dma64desc);
-        if (curr >= di->nrxd || nrxdactive(di, i, curr) > nrxdactive(di, i, di->rxout)) {
-            dma_fail(di, &di->rx_fence, -EIO);
-            return NULL;
-        }
-    }
+	if (!forceall) {
+		if (completed && *completed) {
+			--*completed;
+		} else {
+			unsigned int available = dma_rx_completed(di);
 
-	/* ignore curr if forceall */
-	if (!forceall && (i == curr))
-		return NULL;
+			if (!available)
+				return NULL;
+			/* Refresh after at most four descriptors, including this one. */
+			if (completed)
+				*completed = min(available - 1, 3U);
+		}
+	}
 
 	/* get the packet pointer that corresponds to the rx descriptor */
 	rxp = di->rxp[i];
@@ -1259,14 +1217,15 @@ static struct sk_buff *dma64_getnextrxp(struct dma_info *di, bool forceall)
 	return rxp;
 }
 
-static struct sk_buff *_dma_getnextrxp(struct dma_info *di, bool forceall)
+static struct sk_buff *_dma_getnextrxp(struct dma_info *di, bool forceall,
+					unsigned int *completed)
 {
 	if (di->quarantined || !dma_host_ownership_known(di))
 		return NULL;
 	if (di->nrxd == 0)
 		return NULL;
 
-	return dma64_getnextrxp(di, forceall);
+	return dma64_getnextrxp(di, forceall, completed);
 }
 
 /*
@@ -1279,7 +1238,7 @@ static struct sk_buff *_dma_getnextrxp(struct dma_info *di, bool forceall)
  *   buffer data. After it reaches the max size of buffer, the data continues
  *   in next DMA descriptor buffer WITHOUT DMA header
  */
-int dma_rx(struct dma_pub *pub, struct sk_buff_head *skb_list)
+int dma_rx(struct dma_pub *pub, struct sk_buff_head *skb_list, unsigned int *completed)
 {
 	struct dma_info *di = container_of(pub, struct dma_info, dma);
 	struct sk_buff_head dma_frames;
@@ -1289,9 +1248,8 @@ int dma_rx(struct dma_pub *pub, struct sk_buff_head *skb_list)
 	int resid = 0;
 	int pktcnt = 1;
 
-	skb_queue_head_init(&dma_frames);
  next_frame:
-	p = _dma_getnextrxp(di, false);
+	p = _dma_getnextrxp(di, false, completed);
 	if (p == NULL)
 		return 0;
 
@@ -1302,44 +1260,47 @@ int dma_rx(struct dma_pub *pub, struct sk_buff_head *skb_list)
 	/* set actual length */
 	pkt_len = min((di->rxoffset + len), di->rxbufsize);
 	__skb_trim(p, pkt_len);
-	skb_queue_tail(&dma_frames, p);
 	resid = len - (di->rxbufsize - di->rxoffset);
+	if (resid <= 0) {
+		/* brcms_b_recv owns this gather list until it delivers the frames. */
+		__skb_queue_tail(skb_list, p);
+		return 1;
+	}
 
-	/* check for single or multi-buffer rx */
-	if (resid > 0) {
-		while ((resid > 0) && (p = _dma_getnextrxp(di, false))) {
-			pkt_len = min_t(uint, resid, di->rxbufsize);
-			__skb_trim(p, pkt_len);
-			skb_queue_tail(&dma_frames, p);
-			resid -= di->rxbufsize;
-			pktcnt++;
-		}
+	skb_queue_head_init(&dma_frames);
+	skb_queue_tail(&dma_frames, p);
+	while ((resid > 0) && (p = _dma_getnextrxp(di, false, completed))) {
+		pkt_len = min_t(uint, resid, di->rxbufsize);
+		__skb_trim(p, pkt_len);
+		skb_queue_tail(&dma_frames, p);
+		resid -= di->rxbufsize;
+		pktcnt++;
+	}
 
 #ifdef DEBUG
-		if (resid > 0) {
-			uint cur;
-			cur =
-			    B2I(((bcma_read32(di->core,
-					      DMA64RXREGOFFS(di, status0)) &
-				  D64_RS0_CD_MASK) - di->rcvptrbase) &
-				D64_RS0_CD_MASK, struct dma64desc);
-			brcms_dbg_dma(di->core,
-				      "rxin %d rxout %d, hw_curr %d\n",
-				      di->rxin, di->rxout, cur);
-		}
+	if (resid > 0) {
+		uint cur;
+		cur =
+		    B2I(((bcma_read32(di->core,
+				      DMA64RXREGOFFS(di, status0)) &
+			  D64_RS0_CD_MASK) - di->rcvptrbase) &
+			D64_RS0_CD_MASK, struct dma64desc);
+		brcms_dbg_dma(di->core,
+			      "rxin %d rxout %d, hw_curr %d\n",
+			      di->rxin, di->rxout, cur);
+	}
 #endif				/* DEBUG */
 
-		if ((di->dma.dmactrlflags & DMA_CTRL_RXMULTI) == 0) {
-			brcms_dbg_dma(di->core, "%s: bad frame length (%d)\n",
-				      di->name, len);
-			skb_queue_walk_safe(&dma_frames, p, next) {
-				skb_unlink(p, &dma_frames);
-				brcmu_pkt_buf_free_skb(p);
-			}
-			di->dma.rxgiants++;
-			pktcnt = 1;
-			goto next_frame;
+	if ((di->dma.dmactrlflags & DMA_CTRL_RXMULTI) == 0) {
+		brcms_dbg_dma(di->core, "%s: bad frame length (%d)\n",
+			      di->name, len);
+		skb_queue_walk_safe(&dma_frames, p, next) {
+			skb_unlink(p, &dma_frames);
+			brcmu_pkt_buf_free_skb(p);
 		}
+		di->dma.rxgiants++;
+		pktcnt = 1;
+		goto next_frame;
 	}
 
 	skb_queue_splice_tail(&dma_frames, skb_list);
@@ -1474,7 +1435,7 @@ void dma_rxreclaim(struct dma_pub *pub)
 
 	brcms_dbg_dma(di->core, "%s:\n", di->name);
 
-	while ((p = _dma_getnextrxp(di, true)))
+	while ((p = _dma_getnextrxp(di, true, NULL)))
 		brcmu_pkt_buf_free_skb(p);
 }
 
@@ -2030,17 +1991,10 @@ static int dma_report_reserve(struct brcms_hardware *hw, struct sk_buff *frames[
 		unsigned int count, struct brcms_core_report_token *tokens)
 {
 	struct brcms_core_report_ref ref;
-	unsigned int i;
-	int error;
 	if (!brcms_txs_continuous_profile(hw))
 		return 0;
 	ref = dma_report_ref(hw);
-	for (i = 0; i < count; i++) {
-		error = brcms_core_report_reserve(hw->wlc, &ref, frames[i], &tokens[i]);
-		if (error)
-			return error;
-	}
-	return 0;
+	return brcms_core_report_reserve_many(hw->wlc, &ref, frames, count, tokens);
 }
 
 /* Called before publication only, after unmapping the known mapped prefix.
@@ -2067,19 +2021,30 @@ static int dma_report_rollback(struct brcms_hardware *hw, struct sk_buff *frames
 int dma_fid_report_tx(struct brcms_c_info *wlc, struct brcms_dma_tx_completion *done,
 		unsigned int member, struct sk_buff *skb)
 {
+	struct brcms_core_report_ref ref;
+	int error;
+
 	if (!brcms_txs_continuous_profile(wlc->hw)) {
 		ieee80211_tx_status_irqsafe(wlc->pub->ieee_hw, skb);
 		return 0;
 	}
-	if (!done || member >= done->count || done->frames[member] != skb ||
+	if (!done || member >= done->count || member >= BRCMS_FID_MAX_MEMBERS ||
+	    done->frames[member] != skb ||
 	    ((done->reports_queued | done->reports_released) & BIT(member)) ||
-	    !dma_report_reserved(wlc->hw, &done->reports[member], skb))
-		return dma_grant_fault(wlc->hw, "terminal report lost physical credit");
-	if (brcms_core_report_enqueue(wlc, &done->reports[member], skb))
-		return -EPROTO;
+	    !wlc->hw->txs.runtime)
+		goto credit_fault;
+	ref = dma_report_ref(wlc->hw);
+	error = brcms_core_report_enqueue_physical(wlc, &done->reports[member], skb, &ref);
+	if (error == -ESTALE)
+		goto credit_fault;
+	if (error)
+		return error;
 	done->reports_queued |= BIT(member);
 	brcms_ps_report_queued(wlc, done, member);
 	return 0;
+
+credit_fault:
+	return dma_grant_fault(wlc->hw, "terminal report lost physical credit");
 }
 
 /* Caller has successfully retained this unmapped member in its CPU retry
@@ -2106,27 +2071,13 @@ static bool dma_report_finished(struct brcms_hardware *hw,
 		const struct brcms_dma_tx_completion *done)
 {
 	struct brcms_core_report_ref ref;
-	unsigned int i;
-	u32 all;
+
 	if (!brcms_txs_continuous_profile(hw))
 		return true;
-	if (!done->count || done->count > BRCMS_FID_MAX_MEMBERS)
-		return false;
-	all = done->count == 32 ? U32_MAX : BIT(done->count) - 1;
-	if ((done->reports_queued | done->reports_released) != all ||
-	    (done->reports_queued & done->reports_released))
+	if (!hw->txs.runtime)
 		return false;
 	ref = dma_report_ref(hw);
-	for (i = 0; i < done->count; i++) {
-		if (done->reports_queued & BIT(i)) {
-			if (!brcms_core_report_owned(hw, &done->reports[i], done->frames[i],
-						     &ref, BRCMS_REPORT_QUEUED))
-				return false;
-		} else if (!brcms_core_report_retired(hw, &done->reports[i])) {
-			return false;
-		}
-	}
-	return true;
+	return brcms_core_group_finished(hw, &ref, done);
 }
 
 static int dma_fid_publish_owned(struct dma_info *di, struct sk_buff *frames[],
@@ -2136,7 +2087,7 @@ static int dma_fid_publish_owned(struct dma_info *di, struct sk_buff *frames[],
 	dma_addr_t addr[BRCMS_FID_MAX_MEMBERS];
 	u16 oldfid[BRCMS_FID_MAX_MEMBERS];
 	u16 tickets[BRCMS_FID_MAX_MEMBERS], next_ticket = di->fid_next;
-	struct brcms_cont_ref cont[BRCMS_FID_MAX_MEMBERS];
+	struct brcms_cont_publication cont[BRCMS_FID_MAX_MEMBERS];
 	unsigned int i, j, mapped = 0;
 	u16 index;
 	u64 grant_serial = 0;
@@ -2195,9 +2146,13 @@ static int dma_fid_publish_owned(struct dma_info *di, struct sk_buff *frames[],
  }
 
 	ampdu = !!(IEEE80211_SKB_CB(frames[0])->flags & IEEE80211_TX_CTL_AMPDU);
-	if (single_ref && (ampdu || count != 1 || sta || cookie ||
-	    !brcms_cont_single_valid(di->ampdu_session.wlc, single_ref, frames[0])))
-		return dma_fid_fail(di, "CONT single publication lost CPU receipt");
+	if (single_ref) {
+		if (ampdu || count != 1 || sta || cookie)
+			return dma_fid_fail(di, "CONT single publication lost CPU receipt");
+		cont[0].member = brcms_cont_single_member(hw->wlc, single_ref, frames[0]);
+		if (!cont[0].member)
+			return dma_fid_fail(di, "CONT single publication lost CPU receipt");
+	}
 	if (reusable && ampdu && expected_fifo != TX_AC_BE_FIFO)
 		return dma_fid_fail(di, "service AMPDU outside the single BE owner domain");
 	if (brcms_txs_native_service(hw) && ampdu)
@@ -2231,10 +2186,10 @@ static int dma_fid_publish_owned(struct dma_info *di, struct sk_buff *frames[],
 			return -ENOKEY;
 		oldfid[i] = le16_to_cpu(h->TxFrameID);
 		if (single_ref) {
-			cont[i] = *single_ref;
+			cont[i].ref = *single_ref;
 			error = 0;
 		} else {
-			error = brcms_cont_publication_ref(di->ampdu_session.wlc,
+			error = brcms_cont_prepare_publication(di->ampdu_session.wlc,
 					frames[i], sta, cookie, ampdu, &cont[i]);
 		}
 		if (error)
@@ -2305,7 +2260,7 @@ static int dma_fid_publish_owned(struct dma_info *di, struct sk_buff *frames[],
 			hw->wlc->cc.large_batches++;
 	}
 	error = dma_grant_reserve(di, count, ampdu, single_ref != NULL,
-				  &cont[0], records, frames[0]->priority, native_enqueue_serial, &grant_serial);
+				  &cont[0].ref, records, frames[0]->priority, native_enqueue_serial, &grant_serial);
 	if (error)
 		return error;
 	error = dma_report_reserve(hw, frames, count, reports);
@@ -2355,7 +2310,7 @@ static int dma_fid_publish_owned(struct dma_info *di, struct sk_buff *frames[],
 		entry->grant_serial = grant_serial;
 		entry->report = reports[i];
 		entry->exposure = di->tx_fence.exposure;
-		entry->cont = cont[i];
+		entry->cont = cont[i].ref;
 		entry->host_id = reusable ? di->fid_serial : 0;
 		entry->native = native_fid;
 		entry->frame_control = native_fid ? records[i].frame_control : 0;
@@ -2375,7 +2330,7 @@ static int dma_fid_publish_owned(struct dma_info *di, struct sk_buff *frames[],
 		dma64_dd_upd(di, di->txd64, addr[i], index, &flags, frames[i]->len);
 		di->txp[index] = frames[i];
 		di->fid_state[entry->token] = 1; /* published */
-		brcms_cont_published(di->ampdu_session.wlc, &entry->cont, frames[i]);
+		brcms_cont_publish_prevalidated_locked(di->ampdu_session.wlc, &cont[i]);
 		index = nexttxd(di, index);
 	}
 	if (reusable)
@@ -2417,7 +2372,7 @@ int dma_cont_try_submit(struct dma_pub *pub, struct sk_buff *skb,
 	struct sk_buff *one[] = { skb };
 	int error;
 	if (di->tx_fifo != TX_AC_BE_FIFO || !di->fid_ring ||
-	    !brcms_cont_single_valid(hw->wlc, ref, skb))
+	    !brcms_cont_single_member(hw->wlc, ref, skb))
 		return dma_fid_fail(di, "CONT try-submit invalid CPU owner");
 	if (!dma_tx_publish_allowed(pub)) {
 		error = brcms_txs_publication_check(hw);
@@ -3484,8 +3439,11 @@ static void ampdu_stream_finalize(struct dma_info *di)
   }
   mapped++;
  }
- for (i = 0; i < n; i++)
-  WARN_ON_ONCE(skb_dequeue(&s->skb_list) != frames[i]);
+ for (i = 0; i < n; i++) {
+  struct sk_buff *removed = skb_dequeue(&s->skb_list);
+
+  WARN_ON_ONCE(removed != frames[i]);
+ }
  txout = di->txout;
  for (i = 0; i < n; i++) {
   u32 flags = D64_CTRL1_SOF | D64_CTRL1_IOC | D64_CTRL1_EOF;
@@ -3757,8 +3715,11 @@ int dma_tx4_submit(struct dma_pub *pub, struct sk_buff *frames[],
 	brcms_c_ampdu_finalize(s);
 	if (di->fid_ring) {
 		*last_mcs = ((u8 *)((struct d11txh *)frames[0]->data + 1))[0] & MIMO_PLCP_MCS_MASK;
-		for (i = 0; i < count; i++)
-			WARN_ON_ONCE(skb_dequeue(&s->skb_list) != frames[i]);
+		for (i = 0; i < count; i++) {
+			struct sk_buff *removed = skb_dequeue(&s->skb_list);
+
+			WARN_ON_ONCE(removed != frames[i]);
+		}
 		ret = dma_fid_publish(di, frames, count, sta, cookie);
 		if (ret)
 			goto undo_session;
@@ -3799,8 +3760,11 @@ int dma_tx4_submit(struct dma_pub *pub, struct sk_buff *frames[],
 	/* DMA takes ownership only after every mapping succeeded. Detach the
 	 * temporary skb_list links before the status path can reclaim frames.
 	 */
-	for (i = 0; i < count; i++)
-		WARN_ON_ONCE(skb_dequeue(&s->skb_list) != frames[i]);
+	for (i = 0; i < count; i++) {
+		struct sk_buff *removed = skb_dequeue(&s->skb_list);
+
+		WARN_ON_ONCE(removed != frames[i]);
+	}
 
 	txout = di->txout;
 	for (i = 0; i < count; i++) {

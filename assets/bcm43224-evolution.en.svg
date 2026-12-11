@@ -1,6 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="920" height="1170" viewBox="0 0 920 1170" role="img" aria-labelledby="title desc" lang="en">
-  <title id="title">Seven stages of the BCM43224 wireless driver</title>
-  <desc id="desc">From a 2.4 GHz hotspot to 5 GHz, 40 MHz channels, frame aggregation, transmit status fixes, hybrid encryption and adaptive checks. RC1.2.8 reached 135.01 Mbps upload and 138.05 Mbps download in separate runs, with 9.93 ms echo P99 under simultaneous saturation.</desc>
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="1288" viewBox="0 0 920 1288" role="img" aria-labelledby="title desc" lang="en">
+  <title id="title">Eight stages of the BCM43224 wireless driver</title>
+  <desc id="desc">From a 2.4 GHz hotspot to 5 GHz, 40 MHz channels, frame aggregation, transmit status fixes, hybrid encryption and adaptive checks. RC1.2.9 reached 108.70 Mbps upload and 119.49 Mbps download in separate runs, with 26.05 ms echo P99 under simultaneous saturation.</desc>
   <defs>
     <pattern id="grid" width="18" height="18" patternUnits="userSpaceOnUse">
       <circle cx="1" cy="1" r="1" fill="#b9c7c6"/>
@@ -19,7 +19,7 @@
     </style>
     <g id="via"><circle r="8" fill="#fbf8ec" stroke="#1a5558" stroke-width="3"/><circle r="3" fill="#1a5558"/></g>
   </defs>
-  <rect width="920" height="1170" rx="16" class="paper"/>
+  <rect width="920" height="1288" rx="16" class="paper"/>
   <path d="M0 0H920V164H0Z" fill="#123d42"/>
   <path d="M600 0H920V164H600Z" fill="url(#grid)" opacity=".27"/>
   <!-- Three copper traces terminate at the radio antenna. -->
@@ -31,7 +31,7 @@
   <text x="40" y="41" class="mono" font-size="20" fill="#d6eadd" style="fill:#b6dfcc">wifi-Improve / brcmsmac</text>
   <text x="38" y="106" class="light" font-size="42" font-weight="700">BCM43224 driver evolution</text>
   <text x="41" y="143" class="light" font-size="20">From a 2.4 GHz hotspot to adaptive 5 GHz transmit and receive</text>
-  <path d="M38 203V913l15 16v43" fill="none" stroke="#1a5558" stroke-width="3"/>
+  <path d="M38 203V976l15 16v26" fill="none" stroke="#1a5558" stroke-width="3"/>
   <g stroke="#cbd1c3" stroke-width="1">
     <path d="M73 278H883m-810 118H883m-810 118H883m-810 118H883m-810 118H883m-810 118H883"/>
   </g>
@@ -78,16 +78,28 @@
     <text x="617" y="14" class="mono number">55 <tspan class="heading">reconnects</tspan></text>
     <text x="618" y="44" class="unit">Hardware decryption on every reconnect</text>
   </g>
-  <path d="M53 868v54" fill="none" stroke="#1a5558" stroke-width="3"/>
+  <g transform="translate(0 909)">
+    <use href="#via" x="38"/><text x="72" y="8" class="heading">RC1.2.8 · Adaptive checks</text>
+    <text x="72" y="39" class="detail">Switch checks by load and merge notifications.</text>
+    <g class="blue" transform="translate(450 -1)">
+      <path d="M0 18h15l18-16h67M15 18l18 16h67"/>
+      <path d="M48 -4V8m13-12V8m13-12V8m13-12V8"/>
+      <rect x="48" y="28" width="39" height="12" rx="2"/>
+    </g>
+    <text x="617" y="14" class="mono number">138.05 Mbps</text>
+    <text x="618" y="44" class="unit">PC download · 12/6</text>
+  </g>
+  <g transform="translate(0 118)">
   <rect x="22" y="900" width="876" height="248" rx="12" fill="#154a72"/>
   <circle cx="53" cy="931" r="9" fill="#a6e3b8"/>
-  <text x="78" y="940" class="light" font-size="28" font-weight="700">RC1.2.8 · Select frame checks by load</text>
-  <text x="78" y="978" class="light detail">Per frame at light load, batched at medium load or saturated upload, per frame on saturated download.</text>
+  <text x="78" y="940" class="light" font-size="28" font-weight="700">RC1.2.9 · Refine load detection and skip repeated checks</text>
+  <text x="78" y="978" class="light detail">Lower P99 under two-way and changing loads. Spikes remain at moderate upload and full download.</text>
   <path d="M54 1004h812m-532 20v95m254-95v95" fill="none" stroke="#7498ad" stroke-width="1"/>
   <g class="light mono" font-size="48" style="fill:#c4f0bf">
-    <text x="56" y="1072" style="fill:inherit">138.05</text>
-    <text x="363" y="1072" style="fill:inherit">135.01</text>
-    <text x="620" y="1072" style="fill:inherit">9.93</text>
+    <text x="56" y="1072" style="fill:inherit">119.49</text>
+    <text x="363" y="1072" style="fill:inherit">108.70</text>
+    <text x="620" y="1072" style="fill:inherit">26.05</text>
   </g>
   <g font-size="18"><text x="57" y="1108" class="light">Mbps · download only</text><text x="364" y="1108" class="light">Mbps · upload only</text><text x="621" y="1108" class="light">ms · bidirectional echo P99</text></g>
+  </g>
 </svg>

@@ -20,4 +20,4 @@ extern const u32 mimophytbl_info_sz_rev3,
 		 mimophytbl_info_sz_rev3_volatile2,
 		 mimophytbl_info_sz_rev3_volatile3;
 
-extern const u32 noise_var_tbl_rev3[];
+extern const u32 noise_var_tbl_rev3[][2];

@@ -62,7 +62,7 @@ def convert(archive, output):
     actual = {(folder / name).as_posix(): hashlib.sha256(blob).hexdigest()
               for name, blob in files.items()}
     if actual != expected:
-        raise ValueError("converted firmware does not match the RC1.2.8 manifest")
+        raise ValueError("converted firmware does not match firmware.sha256")
     for name, blob in files.items():
         path = output / folder / name
         if path.exists() and path.read_bytes() != blob:

@@ -148,7 +148,9 @@ extern struct dma_pub *dma_attach(char *name, struct brcms_c_info *wlc,
 				  uint nrxpost, uint rxoffset);
 
 int dma_rxinit(struct dma_pub *pub);
-int dma_rx(struct dma_pub *pub, struct sk_buff_head *skb_list);
+/* Optional count of proven completions. Initialize to zero per locked
+ * gather and discard before refill, reset or dropping the lock. */
+int dma_rx(struct dma_pub *pub, struct sk_buff_head *skb_list, unsigned int *completed);
 bool dma_rxfill(struct dma_pub *pub);
 void brcms_dma_fence_epoch_init(void);
 bool dma_tx_publish_allowed(struct dma_pub *pub);

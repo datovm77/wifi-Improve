@@ -5,6 +5,7 @@
 #include "mac80211_if.h"
 #include "tx_continue.h"
 #include "dma.h"
+#include "ampdu.h"
 
 static int brcms_cont_fault(struct brcms_c_info *wlc, const char *reason)
 {
@@ -20,6 +21,7 @@ brcms_cont_lookup(struct brcms_c_info *wlc, const struct brcms_cont_ref *ref,
 	struct brcms_cont_bank *b;
 	struct brcms_cont_member *m;
 
+	lockdep_assert_held(&wlc->wl->lock);
 	if (!wlc->wl->stream_peers || ref->slot >= BRCMS_STREAM_PEERS ||
 	    (ref->origin != BRCMS_CONT_OLD_BATCH && ref->origin != BRCMS_CONT_RAW_DRAIN))
 		return NULL;
@@ -128,6 +130,22 @@ int brcms_cont_bank_begin(struct brcms_c_info *wlc, struct brcms_exp_peer *p)
 	return 0;
 }
 
+static void brcms_cont_snapshot_raw(struct brcms_cont_member *m, struct sk_buff *skb,
+				    unsigned int hdrlen)
+{
+	struct ieee80211_tx_info *ti = IEEE80211_SKB_CB(skb);
+	const struct ieee80211_hdr *h = (const void *)skb->data;
+
+	m->skb = skb;
+	memcpy(m->source_rates, ti->control.rates, sizeof(m->source_rates));
+	m->mpdu_len = skb->len;
+	m->seq_ctrl = le16_to_cpu(h->seq_ctrl);
+	m->frame_control = le16_to_cpu(h->frame_control);
+	m->header_len = hdrlen;
+	m->queue_mapping = skb_get_queue_mapping(skb);
+	m->format = BRCMS_CONT_RESERVED;
+}
+
 int brcms_cont_reserve(struct brcms_c_info *wlc, struct sk_buff *skb,
 		       unsigned int member)
 {
@@ -157,14 +175,7 @@ int brcms_cont_reserve(struct brcms_c_info *wlc, struct sk_buff *skb,
 	m = &p->cont_bank.members[member];
 	if (m->format != BRCMS_CONT_EMPTY)
 		return brcms_cont_fault(wlc, "CONT snapshot slot already owned");
-	m->skb = skb;
-	memcpy(m->source_rates, ti->control.rates, sizeof(m->source_rates));
-	m->mpdu_len = skb->len;
-	m->seq_ctrl = le16_to_cpu(h->seq_ctrl);
-	m->frame_control = le16_to_cpu(h->frame_control);
-	m->header_len = hdrlen;
-	m->queue_mapping = skb_get_queue_mapping(skb);
-	m->format = BRCMS_CONT_RESERVED;
+	brcms_cont_snapshot_raw(m, skb, hdrlen);
 	return 0;
 }
 
@@ -188,16 +199,19 @@ void brcms_cont_rollback(struct brcms_c_info *wlc, struct sk_buff *skb,
 	memset(m, 0, sizeof(*m));
 }
 
-int brcms_cont_publication_ref(struct brcms_c_info *wlc, struct sk_buff *skb,
+int brcms_cont_prepare_publication(struct brcms_c_info *wlc, struct sk_buff *skb,
 			       struct ieee80211_sta *sta, u32 cookie, bool ampdu,
-			       struct brcms_cont_ref *ref)
+			       struct brcms_cont_publication *publication)
 {
+	struct brcms_cont_ref *ref = &publication->ref;
 	struct brcms_exp_tx4 *e;
 	struct brcms_exp_peer *p;
 	struct brcms_cont_member *m;
 	struct ieee80211_hdr *h;
 	unsigned int member;
 
+	lockdep_assert_held(&wlc->wl->lock);
+	publication->member = NULL;
 	memset(ref, 0, sizeof(*ref));
 	if (!ampdu || !wlc->wl->experimental_tx4_enabled)
 		return 0;
@@ -233,6 +247,7 @@ int brcms_cont_publication_ref(struct brcms_c_info *wlc, struct sk_buff *skb,
 	    m->seq_ctrl != le16_to_cpu(h->seq_ctrl) ||
 	    m->mpdu_len + D11_TXH_LEN + D11_PHY_HDR_LEN != skb->len)
 		goto bad;
+	publication->member = m;
 	return 0;
 bad:
 	return brcms_cont_fault(wlc, "CONT publication lost original member");
@@ -248,14 +263,14 @@ bool brcms_cont_posted_valid(struct brcms_c_info *wlc,
 	return m && m->posted && m->ever_posted && !m->report_pending && !m->terminal;
 }
 
-void brcms_cont_published(struct brcms_c_info *wlc,
-			  const struct brcms_cont_ref *ref, struct sk_buff *skb)
+void brcms_cont_publish_prevalidated_locked(struct brcms_c_info *wlc,
+					    const struct brcms_cont_publication *publication)
 {
-	struct brcms_cont_member *m;
-	if (ref->origin == BRCMS_CONT_NONE)
-		return;
-	m = brcms_cont_lookup(wlc, ref, skb);
-	/* The same locked publication preflight already validated this entry. */
+	struct brcms_cont_member *m = publication->member;
+
+	lockdep_assert_held(&wlc->wl->lock);
+	if (!m)
+		return; /* This publication is outside the continuation protocol. */
 	m->posted = m->ever_posted = true;
 	m->cpu_pending = false;
 }
@@ -303,8 +318,7 @@ void brcms_cont_note_terminal(struct brcms_c_info *wlc,
 		/* A converted old MPDU terminates through the single/CPU path,
 		 * bypassing AMPDU's normal retry-slot retirement. The validated
 		 * owner reaches here before its report consumes the skb. */
-		wlc->wl->stream_peers[e->slot].scb.scb_ampdu.ini[e->tid].txretry[
-			sequence % AMPDU_TX_BA_MAX_WSIZE] = 0;
+		brcms_ampdu_retry_clear(&wlc->wl->stream_peers[e->slot].scb, e->tid, sequence);
 		m->terminal = true;
 	}
 }
@@ -344,13 +358,23 @@ struct brcms_cont_member *brcms_cont_cpu_member(struct brcms_c_info *wlc,
 	return m;
 }
 
-bool brcms_cont_single_valid(struct brcms_c_info *wlc,
+/* The header builder has already replaced the prefix. Set the CPU-owned
+ * layout before checking the resulting header so teardown sees the new layout
+ * even if that check puts the device on HOLD.
+ */
+void brcms_cont_single_built_locked(struct brcms_c_info *wlc, struct brcms_cont_member *member)
+{
+	lockdep_assert_held(&wlc->wl->lock);
+	member->format = BRCMS_CONT_SINGLE_READY;
+}
+
+struct brcms_cont_member *brcms_cont_single_member(struct brcms_c_info *wlc,
 			     const struct brcms_cont_ref *ref, struct sk_buff *skb)
 {
 	struct brcms_cont_member *m = brcms_cont_cpu_member(wlc, ref);
 	return m && m->skb == skb && m->format == BRCMS_CONT_SINGLE_READY &&
 	       wlc->wl->stream_peers[ref->slot].authorized &&
-	       !(IEEE80211_SKB_CB(skb)->flags & IEEE80211_TX_CTL_AMPDU);
+	       !(IEEE80211_SKB_CB(skb)->flags & IEEE80211_TX_CTL_AMPDU) ? m : NULL;
 }
 
 /* Called with the report's independent receipt before clear_status/consume.
@@ -450,14 +474,7 @@ int brcms_cont_take_raw(struct brcms_c_info *wlc, struct brcms_exp_peer *p,
 	b->ba_generation = ref->ba_generation;
 	b->origin = BRCMS_CONT_RAW_DRAIN;
 	b->raw_member = ref->member;
-	m->skb = skb;
-	memcpy(m->source_rates, ti->control.rates, sizeof(m->source_rates));
-	m->mpdu_len = skb->len;
-	m->seq_ctrl = le16_to_cpu(h->seq_ctrl);
-	m->frame_control = le16_to_cpu(h->frame_control);
-	m->header_len = hdrlen;
-	m->queue_mapping = skb_get_queue_mapping(skb);
-	m->format = BRCMS_CONT_RESERVED;
+	brcms_cont_snapshot_raw(m, skb, hdrlen);
 	m->cpu_pending = true;
 	return 0; /* caller now removes exactly this raw-ring head */
 }

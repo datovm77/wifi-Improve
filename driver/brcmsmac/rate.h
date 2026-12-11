@@ -45,7 +45,6 @@ struct brcms_mcs_info {
 	u8 leg_ofdm;
 };
 
-#define BRCMS_MAXMCS	32	/* max valid mcs index */
 #define MCS_TABLE_SIZE	33	/* Number of mcs entries in the table */
 extern const struct brcms_mcs_info mcs_table[];
 
@@ -96,15 +95,12 @@ static inline uint mcs_2_rate(u8 mcs, bool is40, bool sgi)
 /* mimo Space/Time/Frequency mode shift */
 #define RSPEC_STF_SHIFT		11
 /* mimo coding type mask */
-#define RSPEC_CT_MASK		0x0000C000
 /* mimo coding type shift */
-#define RSPEC_CT_SHIFT		14
 /* mimo num STC streams per PLCP defn. */
 #define RSPEC_STC_MASK		0x00300000
 /* mimo num STC streams per PLCP defn. */
 #define RSPEC_STC_SHIFT		20
 /* mimo bit indicates adv coding in use */
-#define RSPEC_LDPC_CODING	0x00400000
 /* mimo bit indicates short GI in use */
 #define RSPEC_SHORT_GI		0x00800000
 /* bit indicates override both rate & mode */

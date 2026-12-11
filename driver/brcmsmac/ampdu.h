@@ -17,7 +17,7 @@
 #ifndef _BRCM_AMPDU_H_
 #define _BRCM_AMPDU_H_
 
-struct scb;
+#include "scb.h"
 struct brcms_exp_tx4;
 struct brcms_dma_tx_completion;
 struct brcms_txs_pair;
@@ -41,6 +41,22 @@ struct brcms_ampdu_session {
 	u16 ampdu_len;
 	u16 dma_len;
 };
+
+/* BA retry slots are indexed by sequence within one station and TID. */
+static inline u8 brcms_ampdu_retry_count(const struct scb *scb, u8 tid, u16 seq)
+{
+	return scb->scb_ampdu.ini[tid].txretry[seq % AMPDU_TX_BA_MAX_WSIZE];
+}
+
+static inline void brcms_ampdu_retry_increment(struct scb *scb, u8 tid, u16 seq)
+{
+	scb->scb_ampdu.ini[tid].txretry[seq % AMPDU_TX_BA_MAX_WSIZE]++;
+}
+
+static inline void brcms_ampdu_retry_clear(struct scb *scb, u8 tid, u16 seq)
+{
+	scb->scb_ampdu.ini[tid].txretry[seq % AMPDU_TX_BA_MAX_WSIZE] = 0;
+}
 
 void brcms_c_ampdu_reset_session(struct brcms_ampdu_session *session,
 				 struct brcms_c_info *wlc);

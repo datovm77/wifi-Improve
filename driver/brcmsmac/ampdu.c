@@ -35,8 +35,6 @@
 #define AMPDU_TX_BA_DEF_WSIZE		64
 /* default Rx ba window size (in pdu) */
 #define AMPDU_RX_BA_DEF_WSIZE		64
-/* max Rx ba window size (in pdu) */
-#define AMPDU_RX_BA_MAX_WSIZE		64
 /* max dur of tx ampdu (in msec) */
 #define	AMPDU_MAX_DUR			5
 /* default tx retry limit */
@@ -45,8 +43,6 @@
 #define AMPDU_DEF_RR_RETRY_LIMIT	2
 /* default ffpld reserved bytes */
 #define AMPDU_DEF_FFPLD_RSVD		2048
-/* # of inis to be freed on detach */
-#define AMPDU_INI_FREE			10
 /* max # of mpdus released at a time */
 #define	AMPDU_SCB_MAX_RELEASE		20
 
@@ -57,9 +53,6 @@
 #define FFPLD_MPDU_SIZE 1800	/* estimate of maximum mpdu size */
 #define FFPLD_MAX_MCS 23	/* we don't deal with mcs 32 */
 #define FFPLD_PLD_INCR 1000	/* increments in bytes */
-#define FFPLD_MAX_AMPDU_CNT 5000	/* maximum number of ampdu we
-					 * accumulate between resets.
-					 */
 
 #define AMPDU_DELIMITER_LEN	4
 
@@ -73,8 +66,6 @@
 	AMPDU_DELIMITER_LEN + 3\
 	+ DOT11_A4_HDR_LEN + DOT11_QOS_LEN + DOT11_IV_MAX_LEN)
 
-/* modulo add/sub, bound = 2^k */
-#define MODADD_POW2(x, y, bound) (((x) + (y)) & ((bound) - 1))
 #define MODSUB_POW2(x, y, bound) (((x) - (y)) & ((bound) - 1))
 
 /* structure to hold tx fifo information and pre-loading state
@@ -952,10 +943,6 @@ brcms_c_ampdu_dotxstatus_complete(struct ampdu_info *ampdu, struct scb *scb,
 			if (supr_status == TX_STATUS_SUPR_BADCH ||
 			    supr_status == TX_STATUS_SUPR_EXPTIME) {
 				retry = false;
-			} else if (supr_status == TX_STATUS_SUPR_EXPTIME) {
-				/* TX underflow:
-				 *   try tuning pre-loading or ampdu size
-				 */
 			} else if (supr_status == TX_STATUS_SUPR_FRAG) {
 				/*
 				 * if there were underflows, but pre-loading
