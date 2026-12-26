@@ -471,6 +471,8 @@ void brcms_c_ampdu_reset_session(struct brcms_ampdu_session *session,
 	session->max_ampdu_frames = 0; /* determined from first MPDU */
 	session->ampdu_len = 0;
 	session->dma_len = 0;
+	session->pack_limit = U32_MAX;
+	session->large = 0;
 }
 
 /*
@@ -544,7 +546,9 @@ int brcms_c_ampdu_add_frame(struct brcms_ampdu_session *session,
 		struct sk_buff *first;
 
 		if (ampdu_frames + 1 > session->max_ampdu_frames ||
-		    session->ampdu_len + len > session->max_ampdu_len)
+		    session->ampdu_len + len > session->max_ampdu_len ||
+		    ((session->large || p->len > TXOFF + 2000) &&
+		     session->ampdu_len + len > session->pack_limit))
 			return -ENOSPC;
 
 		/*
@@ -566,6 +570,7 @@ int brcms_c_ampdu_add_frame(struct brcms_ampdu_session *session,
 	 */
 	session->ampdu_len += len;
 	session->dma_len += p->len;
+	session->large += p->len > TXOFF + 2000;
 
 	tid = (u8)p->priority;
 
@@ -598,6 +603,15 @@ int brcms_c_ampdu_add_frame(struct brcms_ampdu_session *session,
 		mcs = plcp0 & ~MIMO_PLCP_40MHZ;
 		session->max_ampdu_len = min(scb_ampdu->max_rx_ampdu_bytes,
 					     ampdu->max_txlen[mcs][is40][sgi]);
+
+		/* The first MPDU determines the PHY budget. Do not shorten
+		 * old retry groups or ordinary all-single batches.
+		 */
+		if (wlc->wl->stream_build_peer &&
+		    !wlc->wl->stream_build_peer->tx.submitted &&
+		    wlc->wl->stream_build_peer->pack.negotiated)
+			session->pack_limit = brcms_pack_max_bytes(wlc->wl,
+							 mcs_2_rate(mcs, is40, sgi));
 
 		session->max_ampdu_frames = scb_ampdu->max_pdu;
 		{
@@ -652,7 +666,6 @@ void brcms_c_ampdu_finalize(struct brcms_ampdu_session *session)
 	bool fbr_iscck;
 	struct ieee80211_rts *rts;
 	bool use_rts = false, use_cts = false;
-	u16 dma_len = session->dma_len;
 	u16 mimo_ctlchbw = PHY_TXC1_BW_20MHZ;
 	u32 rspec = 0, rspec_fallback = 0;
 	u32 rts_rspec = 0, rts_rspec_fallback = 0;
@@ -791,8 +804,8 @@ void brcms_c_ampdu_finalize(struct brcms_ampdu_session *session)
 				le16_to_cpu(txh->XtraFrameTypes),
 				&fifo_bin, &phy_rate);
 		if (phy_rate >= f->dmaxferrate) {
-			dma_len = min(dma_len, f->ampdu_pld_size);
-			txh->PreloadSize = cpu_to_le16(dma_len);
+			txh->PreloadSize = cpu_to_le16(min_t(u32, session->dma_len,
+							    f->ampdu_pld_size));
 		} else {
 			txh->PreloadSize = 0;
 		}

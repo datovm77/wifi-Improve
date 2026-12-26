@@ -354,6 +354,7 @@ int brcms_txs_native_request_ba(struct brcms_c_info *wlc);
  * No helper grants DMA permission or changes ACK/status. Generation 0 in
  * pending means any generation; slot 0xffff means any report. */
 bool brcms_core_report_pending(const struct brcms_hardware *hw, u16 slot, u32 generation);
+bool brcms_core_native_only(const struct brcms_hardware *hw, u16 slot, u32 assoc, u32 vif);
 int brcms_core_report_reserve_many(struct brcms_c_info *wlc,
 		const struct brcms_core_report_ref *ref, struct sk_buff *frames[],
 		unsigned int count, struct brcms_core_report_token *tokens);

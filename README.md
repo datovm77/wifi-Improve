@@ -2,9 +2,24 @@
 
 **简体中文** · [English](README.en.md)
 
-这是我在 Debian 上为 Broadcom BCM43224 改的 `brcmsmac` 无线驱动。最初只能开 2.4 GHz 热点，电脑下载实测 35.09–64.88 Mbps。现在用 **RC1.2.9** 开 5 GHz 热点，满载下载 **119.49 Mbps，是最初四轮的 1.84–3.41 倍**。
+这是我在 Debian 上为 Broadcom BCM43224 改的 `brcmsmac` 热点驱动。**RC1.3.0** 同时更新了驱动和 Linux 无线子系统 `mac80211`。与上一版测试稿相比，双向满载回声 P99 从 **72.44 降到 11.22 ms**，整机平均 CPU 占用从 **29.22% 降到 24.01%**。
 
-## 原版 brcmsmac 与 RC1.2.9
+## RC1.3.0 实测
+
+同一台电脑直连 5 GHz、40 MHz 热点，另有一台设备关联。每版正反序各一轮，每轮四场景各 20 秒，每秒 40 次 TCP 回声。基线是加聚合恢复补丁的 RC1.2.9。下表中的吞吐是局域网有效载荷速率，双向和变载均为上下行合计。
+
+| 场景 | RC1.2.9 → RC1.3.0 吞吐 Mbps | 回声 P99 ms |
+|---|---:|---:|
+| 满载下载 | 118.23 → 155.27 | 39.21 → 9.26 |
+| 双向满载 | 147.71 → 168.48 | 19.04 → 11.22 |
+| 频繁变载 | 122.53 → 136.42 | 21.77 → 34.65 |
+| 30 Mbps 上传 | 29.98 → 29.97 | 72.24 → 3.97 |
+
+四场景等时平均吞吐提高 17.1%，整机 CPU 时间从 68.62 降到 62.69 秒/GB。处理更多流量时，整机平均 CPU 占用从 22.43% 升到 24.01%。没有测量瓦数。追加 12 段双向与变载交错测试，两类 P99 分别为 12.16 和 16.38 ms，变载仍有 7 次回声超过 100 ms、1 次热点发送失败。客户端省电期间仍可能出现长尾。[分场景 CSV](benchmarks/rc1.3.0.csv) 包含测试稿和全部复验。D 首轮有第二台设备中途加入。
+
+新版本对已排队的连续 TCP 数据段试用双包 A-MSDU，根据实际服务时间和重试决定是否继续。拥塞和唤醒后先缩短新批次。睡眠重传沿用同批次的绝对截止时间。第一个符合条件的站点可占用一个硬件接收地址，其余走软件路径，无需写入客户端地址。测试时热点采用 `beacon_int=50` 和 `dtim_period=2`，保持每 100 TU 发送一次 DTIM。未修改电脑策略。
+
+## 历史对照 · 原版 brcmsmac 与 RC1.2.9
 
 RC1.2.9 日用配置为 Debian `6.12.115+deb13.1-amd64`、5 GHz 信道 36、40 MHz。
 
@@ -46,6 +61,7 @@ RC1.2.9 日用配置为 Debian `6.12.115+deb13.1-amd64`、5 GHz 信道 36、40 M
 | RC1.2.2 → RC1.2.5 | 引入混合 CCMP，随后支持安全复用硬件密钥槽 | RC1.2.2 同次开机启用加速前后，满载上传 138.4 → 149.7，下载 136.3 → 152.4；RC1.2.5 连续重连 55 次，每次均观测到硬件解密 |
 | RC1.2.8（2026-12-06） | 按收发负载选择逐帧或批量检查，合并同一批内的任务通知 | 单向上传 **135.01**、下载 **138.05**；双向满载上传 **72.50**、下载 **102.40**，回声 P99 **9.93 ms** |
 | **RC1.2.9（2026-12-11）** | 修正双向负载判断，复用包内加密计算，缩小设备槽扫描范围 | 单向上传 **108.70**、下载 **119.49**。双向满载上传 **56.44**、下载 **90.34**，回声 P99 **26.05 ms** |
+| **RC1.3.0** | 双包聚合、全站负载估算和省电恢复 | 下载 **155.27**，双向合计 **168.48**，P99 **11.22 ms** |
 
 </details>
 
@@ -82,17 +98,28 @@ curl -fLO https://sources.openwrt.org/broadcom-wl-5.100.138.tar.bz2
 python3 tools/convert_firmware.py broadcom-wl-5.100.138.tar.bz2 out
 ```
 
-## 构建 RC1.2.9
+## 构建 RC1.3.0
 
-源码针对 BCM43224 和 Debian amd64 内核 `6.12.115+deb13.1-amd64`。在已安装对应内核头文件及构建工具的 Linux 主机上，从仓库根目录运行：
+在仓库根目录准备 Debian 的原版 Linux 6.12.115 源码压缩包、对应 amd64 内核头文件、Git 和构建工具。以下命令会在新目录中构建配套模块。
 
 ```sh
-make -C /lib/modules/6.12.115+deb13.1-amd64/build M="$PWD/driver/brcmsmac" CONFIG_BRCMSMAC=m modules
+set -eu
+src=linux_6.12.115.orig.tar.xz
+echo "eaccd6c987f438de08039859df5507600a31245bb041ca62f2ef3fd30bd2172d  $src" | sha256sum -c -
+mkdir build-rc130
+cp -r driver/brcmsmac driver/include build-rc130/
+tar -xf "$src" -C build-rc130 --strip-components=1 linux-6.12.115/net/mac80211
+git apply --directory=build-rc130 patches/mac80211-6.12.115.patch
+cp build-rc130/brcmsmac/ccmp_ssse3.c build-rc130/brcmsmac/ccmp_ssse3.h build-rc130/net/mac80211/
+(cd build-rc130 && sha256sum -c ../sources.sha256)
+for dir in brcmsmac net/mac80211; do
+    make -C /lib/modules/6.12.115+deb13.1-amd64/build M="$PWD/build-rc130/$dir" CONFIG_BRCMSMAC=m KCFLAGS=-fstack-usage modules
+    name=$(basename "$dir")
+    objcopy --strip-debug "build-rc130/$dir/$name.ko" "build-rc130/$name.ko"
+done
 ```
 
-产物为 `driver/brcmsmac/brcmsmac.ko`。运行时需要修正过初始化表的 666.2 固件组合。驱动请求的两个文件位于固件目录的 `brcm/gateway666/` 下，可用[固件文件名及 SHA-256](firmware.sha256)核对自己的副本。此仓库仅发布驱动源码。
-
-上面的性能来自登记了测试电脑的日用构建。公开源码在 [main.c](driver/brcmsmac/main.c) 的 `memcpy(wlc->cc.addr, ...)` 处将六个地址字节置零，默认没有设备启用专用混合加速。自行复现该路径时，需在本地用测试客户端地址的六个字节替换该初始值并重新编译。[验收时的模块参数](module-options.txt)列出了日用构建的无线配置。
+运行模块位于 `build-rc130/`，完整调试副本留在各自子目录。参见[测试参数](module-options.txt)。该补丁涉及内核公共无线子系统，适用于已验证的 Debian amd64 内核。请保留原模块和独立恢复通道。命令仅构建，不安装。
 
 [六种负载的测量数据（CSV）](benchmarks/rc1.2.9.csv)中，上传和下载从客户端角度计量。延迟为本地回声往返时间。无线 CPU 秒/GB 按 Linux 无线内核栈采样时间除以双向实收载荷计算，1 GB 为十亿字节。
 

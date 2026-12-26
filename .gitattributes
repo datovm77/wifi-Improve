@@ -3,3 +3,5 @@ driver/** -text
 *.svg text eol=lf
 *.csv text eol=lf
 *.txt text eol=lf
+patches/** -text -whitespace
+sources.sha256 text eol=lf

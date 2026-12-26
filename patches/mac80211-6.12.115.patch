@@ -1,0 +1,871 @@
+--- a/net/mac80211/Makefile
++++ b/net/mac80211/Makefile
+@@ -68,5 +68,7 @@
+ obj-y += tests/
+ 
+ mac80211-y += wbrf.o
++mac80211-$(CONFIG_X86_64) += ap_ccmp.o ccmp_ssse3.o
++CFLAGS_ccmp_ssse3.o += -mssse3 -mno-avx
+ 
+ ccflags-y += -DDEBUG
+--- a/net/mac80211/agg-tx.c
++++ b/net/mac80211/agg-tx.c
+@@ -58,7 +58,7 @@
+  * complete.
+  */
+ 
+-static void ieee80211_send_addba_request(struct ieee80211_sub_if_data *sdata,
++static int ieee80211_send_addba_request(struct ieee80211_sub_if_data *sdata,
+ 					 const u8 *da, u16 tid,
+ 					 u8 dialog_token, u16 start_seq_num,
+ 					 u16 agg_size, u16 timeout)
+@@ -71,7 +71,7 @@
+ 	skb = dev_alloc_skb(sizeof(*mgmt) + local->hw.extra_tx_headroom);
+ 
+ 	if (!skb)
+-		return;
++		return -ENOMEM;
+ 
+ 	skb_reserve(skb, local->hw.extra_tx_headroom);
+ 	mgmt = ieee80211_mgmt_ba(skb, da, sdata);
+@@ -94,6 +94,7 @@
+ 					cpu_to_le16(start_seq_num << 4);
+ 
+ 	ieee80211_tx_skb_tid(sdata, skb, tid, -1);
++	return 0;
+ }
+ 
+ void ieee80211_send_bar(struct ieee80211_vif *vif, u8 *ra, u16 tid, u16 ssn)
+@@ -349,6 +350,7 @@
+ 		return 0;
+ 	}
+ 
++	trace_tx_ba_transition(sta, tid, "stop", reason, tid_tx->buf_size);
+ 	set_bit(HT_AGG_STATE_STOPPING, &tid_tx->state);
+ 
+ 	ieee80211_agg_stop_txq(sta, tid);
+@@ -430,10 +432,42 @@
+ 		return;
+ 	}
+ 
++	trace_tx_ba_transition(sta, tid, "timeout", -ETIMEDOUT, 0);
+ 	ht_dbg(sta->sdata, "addBA response timer expired on %pM tid %d\n",
+ 	       sta->sta.addr, tid);
+ 
+ 	ieee80211_stop_tx_ba_session(&sta->sta, tid);
++}
++
++static unsigned long ieee80211_ba_holdoff(struct sta_info *sta, u16 tid)
++{
++	struct sta_ampdu_mlme *m = &sta->ampdu_mlme;
++	unsigned int count = m->addba_req_num[tid];
++
++	lockdep_assert_held(&sta->lock);
++	if (count <= HT_AGG_BURST_RETRIES)
++		return 0;
++	if (count <= HT_AGG_MAX_RETRIES)
++		return HT_AGG_RETRIES_PERIOD;
++	if (sta->sdata->vif.type != NL80211_IFTYPE_AP ||
++	    !(m->tx_ba_proven & BIT(tid)))
++		return ULONG_MAX;
++
++	return (60UL * HZ) << min(2U, count - HT_AGG_MAX_RETRIES - 1);
++}
++
++static void ieee80211_ba_hint(struct sta_info *sta, u16 tid, unsigned long delay)
++{
++	lockdep_assert_held(&sta->lock);
++	if (sta->sdata->vif.type != NL80211_IFTYPE_AP)
++		return;
++	/* A permanently ineligible TID is rechecked at most once per
++	 * minute by normal TX. Only the locked path may reject for good.
++	 */
++	if (delay == ULONG_MAX)
++		delay = 60UL * HZ;
++	WRITE_ONCE(sta->ampdu_mlme.auto_ba_after[tid],
++		   delay ? (jiffies + delay ?: 1UL) : 0);
+ }
+ 
+ static void ieee80211_send_addba_with_timeout(struct sta_info *sta,
+@@ -443,6 +477,7 @@
+ 	struct ieee80211_local *local = sta->local;
+ 	u8 tid = tid_tx->tid;
+ 	u16 buf_size;
++	int ret;
+ 
+ 	if (WARN_ON_ONCE(test_bit(HT_AGG_STATE_STOPPING, &tid_tx->state) ||
+ 			 test_bit(HT_AGG_STATE_WANT_STOP, &tid_tx->state)))
+@@ -454,11 +489,6 @@
+ 	mod_timer(&tid_tx->addba_resp_timer, jiffies + ADDBA_RESP_INTERVAL);
+ 	ht_dbg(sdata, "activated addBA response timer on %pM tid %d\n",
+ 	       sta->sta.addr, tid);
+-
+-	spin_lock_bh(&sta->lock);
+-	sta->ampdu_mlme.last_addba_req_time[tid] = jiffies;
+-	sta->ampdu_mlme.addba_req_num[tid]++;
+-	spin_unlock_bh(&sta->lock);
+ 
+ 	if (sta->sta.deflink.he_cap.has_he) {
+ 		buf_size = local->hw.max_tx_aggregation_subframes;
+@@ -473,9 +503,30 @@
+ 	}
+ 
+ 	/* send AddBA request */
+-	ieee80211_send_addba_request(sdata, sta->sta.addr, tid,
+-				     tid_tx->dialog_token, tid_tx->ssn,
+-				     buf_size, tid_tx->timeout);
++	ret = ieee80211_send_addba_request(sdata, sta->sta.addr, tid,
++					  tid_tx->dialog_token, tid_tx->ssn,
++					  buf_size, tid_tx->timeout);
++	/* The response is processed under this same wiphy lock. Do not
++	 * attribute a local skb allocation failure to the remote station.
++	 */
++	spin_lock_bh(&sta->lock);
++	if (!ret || sdata->vif.type != NL80211_IFTYPE_AP) {
++		sta->ampdu_mlme.last_addba_req_time[tid] = jiffies;
++		if (sta->ampdu_mlme.addba_req_num[tid] < HT_AGG_MAX_RETRIES + 3)
++			sta->ampdu_mlme.addba_req_num[tid]++;
++		ieee80211_ba_hint(sta, tid, ieee80211_ba_holdoff(sta, tid));
++	} else {
++		ieee80211_ba_hint(sta, tid, HZ);
++	}
++	spin_unlock_bh(&sta->lock);
++
++	/* Queued is not an acknowledgement from the peer. */
++	trace_tx_ba_transition(sta, tid, ret ? "allocation" : "submitted", ret, buf_size);
++	if (ret && sdata->vif.type == NL80211_IFTYPE_AP) {
++		del_timer_sync(&tid_tx->addba_resp_timer);
++		ieee80211_stop_tx_ba_session(&sta->sta, tid);
++		return;
++	}
+ 
+ 	WARN_ON(test_and_set_bit(HT_AGG_STATE_SENT_ADDBA, &tid_tx->state));
+ }
+@@ -515,6 +566,7 @@
+ 	params.ssn = sta->tid_seq[tid] >> 4;
+ 	ret = drv_ampdu_action(local, sdata, &params);
+ 	tid_tx->ssn = params.ssn;
++	trace_tx_ba_transition(sta, tid, "driver_start", ret, 0);
+ 	if (ret == IEEE80211_AMPDU_TX_START_DELAY_ADDBA) {
+ 		return;
+ 	} else if (ret == IEEE80211_AMPDU_TX_START_IMMEDIATE) {
+@@ -529,6 +581,11 @@
+ 		       "BA request denied - HW unavailable for %pM tid %d\n",
+ 		       sta->sta.addr, tid);
+ 		spin_lock_bh(&sta->lock);
++		/* A local denial has not consumed an over-the-air attempt.
++		 * In particular it must not renew a 240-second peer timeout.
++		 */
++		ieee80211_ba_hint(sta, tid, ret == -EOPNOTSUPP ?
++				  30UL * HZ : msecs_to_jiffies(250));
+ 		ieee80211_agg_splice_packets(sdata, tid_tx, tid);
+ 		ieee80211_assign_tid_tx(sta, tid, NULL);
+ 		ieee80211_agg_splice_finish(sdata, tid);
+@@ -666,25 +723,17 @@
+ 
+ 	spin_lock_bh(&sta->lock);
+ 
+-	/* we have tried too many times, receiver does not want A-MPDU */
+-	if (sta->ampdu_mlme.addba_req_num[tid] > HT_AGG_MAX_RETRIES) {
+-		ret = -EBUSY;
+-		goto err_unlock_sta;
+-	}
+-
+-	/*
+-	 * if we have tried more than HT_AGG_BURST_RETRIES times we
+-	 * will spread our requests in time to avoid stalling connection
+-	 * for too long
+-	 */
+-	if (sta->ampdu_mlme.addba_req_num[tid] > HT_AGG_BURST_RETRIES &&
+-	    time_before(jiffies, sta->ampdu_mlme.last_addba_req_time[tid] +
+-			HT_AGG_RETRIES_PERIOD)) {
+-		ht_dbg(sdata,
+-		       "BA request denied - %d failed requests on %pM tid %u\n",
+-		       sta->ampdu_mlme.addba_req_num[tid], sta->sta.addr, tid);
+-		ret = -EBUSY;
+-		goto err_unlock_sta;
++	{
++		unsigned long delay = ieee80211_ba_holdoff(sta, tid);
++		unsigned long last = sta->ampdu_mlme.last_addba_req_time[tid];
++
++		if (delay == ULONG_MAX ||
++		    (delay && time_before(jiffies, last + delay))) {
++			if (delay == ULONG_MAX)
++				ieee80211_ba_hint(sta, tid, delay);
++			ret = -EBUSY;
++			goto err_unlock_sta;
++		}
+ 	}
+ 
+ 	tid_tx = rcu_dereference_protected_tid_tx(sta, tid);
+@@ -726,6 +775,8 @@
+ 	 * Finally, assign it to the start array; the work item will
+ 	 * collect it and move it to the normal array.
+ 	 */
++	/* Cover the gap until the wiphy worker publishes tid_tx. */
++	ieee80211_ba_hint(sta, tid, msecs_to_jiffies(25));
+ 	sta->ampdu_mlme.tid_start_tx[tid] = tid_tx;
+ 
+ 	wiphy_work_queue(local->hw.wiphy, &sta->ampdu_mlme.work);
+@@ -737,10 +788,11 @@
+ }
+ EXPORT_SYMBOL(ieee80211_start_tx_ba_session);
+ 
+-static void ieee80211_agg_tx_operational(struct ieee80211_local *local,
++static bool ieee80211_agg_tx_operational(struct ieee80211_local *local,
+ 					 struct sta_info *sta, u16 tid)
+ {
+ 	struct tid_ampdu_tx *tid_tx;
++	int result;
+ 	struct ieee80211_ampdu_params params = {
+ 		.sta = &sta->sta,
+ 		.action = IEEE80211_AMPDU_TX_OPERATIONAL,
+@@ -758,7 +810,16 @@
+ 	ht_dbg(sta->sdata, "Aggregation is on for %pM tid %d\n",
+ 	       sta->sta.addr, tid);
+ 
+-	drv_ampdu_action(local, sta->sdata, &params);
++	/* AP state and driver state must not diverge on a late refusal.
++	 * Let normal STOP retire the started session and release its TXQ.
++	 */
++	result = drv_ampdu_action(local, sta->sdata, &params);
++
++	if (result && sta->sdata->vif.type == NL80211_IFTYPE_AP) {
++		trace_tx_ba_transition(sta, tid, "driver_refused", result, params.buf_size);
++		ieee80211_stop_tx_ba_session(&sta->sta, tid);
++		return false;
++	}
+ 
+ 	/*
+ 	 * synchronize with TX path, while splicing the TX path
+@@ -773,11 +834,15 @@
+ 	 * the common case.
+ 	 */
+ 	set_bit(HT_AGG_STATE_OPERATIONAL, &tid_tx->state);
++	sta->ampdu_mlme.tx_ba_proven |= BIT(tid);
++	ieee80211_ba_hint(sta, tid, 0);
+ 	ieee80211_agg_splice_finish(sta->sdata, tid);
+ 
+ 	spin_unlock_bh(&sta->lock);
+ 
++	trace_tx_ba_transition(sta, tid, "operational", 0, tid_tx->buf_size);
+ 	ieee80211_agg_start_txq(sta, tid, true);
++	return true;
+ }
+ 
+ void ieee80211_start_tx_ba_cb(struct sta_info *sta, int tid,
+@@ -973,7 +1038,7 @@
+ 	buf_size = min(buf_size, local->hw.max_tx_aggregation_subframes);
+ 
+ 	txq = sta->sta.txq[tid];
+-	if (!amsdu && txq)
++	if (sta->sdata->vif.type != NL80211_IFTYPE_AP && !amsdu && txq)
+ 		set_bit(IEEE80211_TXQ_NO_AMSDU, &to_txq_info(txq)->flags);
+ 
+ 	tid_tx = rcu_dereference_protected_tid_tx(sta, tid);
+@@ -981,6 +1046,7 @@
+ 		return;
+ 
+ 	if (mgmt->u.action.u.addba_resp.dialog_token != tid_tx->dialog_token) {
++		trace_tx_ba_transition(sta, tid, "stale", -ESTALE, buf_size);
+ 		ht_dbg(sta->sdata, "wrong addBA response token, %pM tid %d\n",
+ 		       sta->sta.addr, tid);
+ 		return;
+@@ -998,6 +1064,7 @@
+ 	 */
+ 	if (test_bit(HT_AGG_STATE_WANT_STOP, &tid_tx->state) ||
+ 	    test_bit(HT_AGG_STATE_STOPPING, &tid_tx->state)) {
++		trace_tx_ba_transition(sta, tid, "late", -ECANCELED, buf_size);
+ 		ht_dbg(sta->sdata,
+ 		       "got addBA resp for %pM tid %d but we already gave up\n",
+ 		       sta->sta.addr, tid);
+@@ -1020,11 +1087,18 @@
+ 
+ 		tid_tx->buf_size = buf_size;
+ 		tid_tx->amsdu = amsdu;
+-
+-		if (test_bit(HT_AGG_STATE_DRV_READY, &tid_tx->state))
+-			ieee80211_agg_tx_operational(local, sta, tid);
+-
++		if (txq && sta->sdata->vif.type == NL80211_IFTYPE_AP)
++			assign_bit(IEEE80211_TXQ_NO_AMSDU, &to_txq_info(txq)->flags,
++				   !amsdu);
++
++		trace_tx_ba_transition(sta, tid, "accepted", 0, buf_size);
++		if (test_bit(HT_AGG_STATE_DRV_READY, &tid_tx->state) &&
++		    !ieee80211_agg_tx_operational(local, sta, tid))
++			return;
++
++		spin_lock_bh(&sta->lock);
+ 		sta->ampdu_mlme.addba_req_num[tid] = 0;
++		spin_unlock_bh(&sta->lock);
+ 
+ 		tid_tx->timeout =
+ 			le16_to_cpu(mgmt->u.action.u.addba_resp.timeout);
+@@ -1036,6 +1110,8 @@
+ 		}
+ 
+ 	} else {
++		trace_tx_ba_transition(sta, tid, "declined",
++				       le16_to_cpu(mgmt->u.action.u.addba_resp.status), buf_size);
+ 		__ieee80211_stop_tx_ba_session(sta, tid, AGG_STOP_DECLINED);
+ 	}
+ }
+--- /dev/null
++++ b/net/mac80211/ap_ccmp.c
+@@ -0,0 +1,85 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Software CCMP-128 on SSSE3-only APs. This translation unit is compiled
++ * with normal kernel flags. Only ccmp_ssse3.o may access XMM registers.
++ */
++#include <linux/fips.h>
++#include <linux/moduleparam.h>
++#include <linux/slab.h>
++#include <linux/unaligned.h>
++#include <asm/cpufeature.h>
++#include <asm/fpu/api.h>
++#include <asm/simd.h>
++#include <crypto/internal/simd.h>
++#include "ap_ccmp.h"
++#include "ccmp_ssse3.h"
++
++static bool ap_ccmp_vector = true;
++module_param(ap_ccmp_vector, bool, 0444);
++MODULE_PARM_DESC(ap_ccmp_vector, "Allow AP software CCMP-128 acceleration on SSSE3 CPUs without AES-NI");
++
++void ieee80211_ap_ccmp_setup(struct ieee80211_key *key)
++{
++	struct ccmp_ssse3_key *schedule;
++
++	/* Called once before publication. A device that can use AES-NI
++	 * keeps its kernel crypto provider. Never bypass a FIPS policy.
++	 */
++	if (!ap_ccmp_vector || fips_enabled || !boot_cpu_has(X86_FEATURE_SSSE3) ||
++	    boot_cpu_has(X86_FEATURE_AES) || !key->sta ||
++	    key->sdata->vif.type != NL80211_IFTYPE_AP ||
++	    key->conf.cipher != WLAN_CIPHER_SUITE_CCMP ||
++	    !(key->conf.flags & IEEE80211_KEY_FLAG_PAIRWISE) ||
++	    key->conf.keylen != 16 || key->conf.iv_len != IEEE80211_CCMP_HDR_LEN ||
++	    key->conf.icv_len != IEEE80211_CCMP_MIC_LEN)
++		return;
++
++	schedule = kmalloc(sizeof(*schedule), GFP_KERNEL);
++	if (!schedule)
++		return;
++	if (!crypto_simd_usable()) {
++		kfree_sensitive(schedule);
++		return;
++	}
++	kernel_fpu_begin();
++	ccmp_ssse3_setkey(schedule, key->conf.key);
++	kernel_fpu_end();
++	key->u.ccmp.vector = schedule;
++}
++
++/* -EAGAIN means the skb is still untouched. After entering the backend,
++ * even a failed tag is final: never retry on a modified input buffer.
++ */
++int ieee80211_ap_ccmp_data(struct ieee80211_key *key, struct sk_buff *skb,
++			  bool decrypt, u8 *b0, u8 *aad, u8 *data, size_t size,
++			  u8 *mic, unsigned int mic_len)
++{
++	const struct ieee80211_hdr *hdr = (void *)skb->data;
++	unsigned int alen;
++	int err;
++
++	if (!ieee80211_ap_ccmp_key(key) || mic_len != IEEE80211_CCMP_MIC_LEN ||
++	    size < 192 || size > 4096 || skb_is_nonlinear(skb) ||
++	    skb_shared(skb) || skb_cloned(skb) || skb_headlen(skb) < 24 ||
++	    !ieee80211_is_data_present(hdr->frame_control) ||
++	    !ieee80211_has_protected(hdr->frame_control) || b0[0] != 1 ||
++	    mic != data + size || mic + mic_len != skb_tail_pointer(skb))
++		return -EAGAIN;
++
++	/* Reuse the standard AAD and nonce (including A4/SPP when set).
++	 * The first two bytes are the AAD length, not authenticated data.
++	 */
++	alen = get_unaligned_be16(aad);
++	if (alen > 30 || !crypto_simd_usable())
++		return -EAGAIN;
++
++	kernel_fpu_begin();
++	if (decrypt)
++		err = ccmp_ssse3_decrypt(key->u.ccmp.vector, b0 + 1, aad + 2, alen,
++					 data, size, mic);
++	else
++		err = ccmp_ssse3_encrypt(key->u.ccmp.vector, b0 + 1, aad + 2, alen,
++					 data, size, mic);
++	kernel_fpu_end();
++	return err == -EAGAIN ? -EIO : err;
++}
+--- /dev/null
++++ b/net/mac80211/ap_ccmp.h
+@@ -0,0 +1,33 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef MAC80211_AP_CCMP_H
++#define MAC80211_AP_CCMP_H
++
++#include "ieee80211_i.h"
++#include "key.h"
++
++/* The schedule follows the existing mac80211 key lifetime. No hardware
++ * slot, key index, packet number or station table is allocated here.
++ */
++#ifdef CONFIG_X86_64
++void ieee80211_ap_ccmp_setup(struct ieee80211_key *key);
++int ieee80211_ap_ccmp_data(struct ieee80211_key *key, struct sk_buff *skb,
++			  bool decrypt, u8 *b0, u8 *aad, u8 *data, size_t size,
++			  u8 *mic, unsigned int mic_len);
++#else
++static inline void ieee80211_ap_ccmp_setup(struct ieee80211_key *key) {}
++static inline int ieee80211_ap_ccmp_data(struct ieee80211_key *key, struct sk_buff *skb,
++					 bool decrypt, u8 *b0, u8 *aad, u8 *data,
++					 size_t size, u8 *mic, unsigned int mic_len)
++{
++	return -EAGAIN;
++}
++#endif
++
++static inline bool ieee80211_ap_ccmp_key(const struct ieee80211_key *key)
++{
++	return key && key->conf.cipher == WLAN_CIPHER_SUITE_CCMP &&
++	       key->u.ccmp.vector && !(key->flags & (KEY_FLAG_UPLOADED_TO_HARDWARE |
++						     KEY_FLAG_TAINTED));
++}
++
++#endif
+--- a/net/mac80211/key.c
++++ b/net/mac80211/key.c
+@@ -23,6 +23,7 @@
+ #include "driver-ops.h"
+ #include "debugfs_key.h"
+ #include "aes_ccm.h"
++#include "ap_ccmp.h"
+ #include "aes_cmac.h"
+ #include "aes_gmac.h"
+ #include "aes_gcm.h"
+@@ -748,6 +749,7 @@
+ 	switch (key->conf.cipher) {
+ 	case WLAN_CIPHER_SUITE_CCMP:
+ 	case WLAN_CIPHER_SUITE_CCMP_256:
++		kfree_sensitive(key->u.ccmp.vector);
+ 		ieee80211_aes_key_free(key->u.ccmp.tfm);
+ 		break;
+ 	case WLAN_CIPHER_SUITE_AES_CMAC:
+@@ -935,6 +937,9 @@
+ 	if (sta && sta->sta.spp_amsdu)
+ 		key->conf.flags |= IEEE80211_KEY_FLAG_SPP_AMSDU;
+ 
++	if (pairwise)
++		ieee80211_ap_ccmp_setup(key);
++
+ 	increment_tailroom_need_count(sdata);
+ 
+ 	ret = ieee80211_key_replace(sdata, link, sta, pairwise, old_key, key);
+--- a/net/mac80211/key.h
++++ b/net/mac80211/key.h
+@@ -90,6 +90,8 @@
+ 			u8 rx_pn[IEEE80211_NUM_TIDS + 1][IEEE80211_CCMP_PN_LEN];
+ 			struct crypto_aead *tfm;
+ 			u32 replays; /* dot11RSNAStatsCCMPReplays */
++			/* Optional software schedule, immutable until key destruction. */
++			struct ccmp_ssse3_key *vector;
+ 		} ccmp;
+ 		struct {
+ 			u8 rx_pn[IEEE80211_CMAC_PN_LEN];
+--- a/net/mac80211/sta_info.h
++++ b/net/mac80211/sta_info.h
+@@ -276,6 +276,8 @@
+  *	by wiphy mutex but also sta->lock
+  * @last_addba_req_time: timestamp of the last addBA request.
+  * @addba_req_num: number of times addBA request has been sent.
++ * @auto_ba_after: AP traffic trigger hint only. Zero means no holdoff.
++ * @tx_ba_proven: TIDs operational on this station before, under sta->lock.
+  * @dialog_token_allocator: dialog token enumerator for each new session;
+  */
+ struct sta_ampdu_mlme {
+@@ -294,6 +296,8 @@
+ 	unsigned long last_addba_req_time[IEEE80211_NUM_TIDS];
+ 	u8 addba_req_num[IEEE80211_NUM_TIDS];
+ 	u8 dialog_token_allocator;
++	u16 tx_ba_proven;
++	unsigned long auto_ba_after[IEEE80211_NUM_TIDS];
+ };
+ 
+ 
+@@ -310,6 +314,7 @@
+  * @sa_offs: offset of the SA
+  * @da_offs: offset of the DA
+  * @pn_offs: offset where to put PN for crypto (or 0 if not needed)
++ * @ap_sw_ccmp: AP data with a reserved IV, sealed at dequeue
+  * @band: band this will be transmitted on, for tx_info
+  * @rcu_head: RCU head to free this struct
+  *
+@@ -322,6 +327,7 @@
+ 	u8 hdr_len;
+ 	u8 sa_offs, da_offs, pn_offs;
+ 	u8 band;
++	bool ap_sw_ccmp;
+ 	u8 hdr[30 + 2 + IEEE80211_FAST_XMIT_MAX_IV +
+ 	       sizeof(rfc1042_header)] __aligned(2);
+ 
+--- a/net/mac80211/trace.h
++++ b/net/mac80211/trace.h
+@@ -14,6 +14,37 @@
+ 
+ #undef TRACE_SYSTEM
+ #define TRACE_SYSTEM mac80211
++
++/* No addresses, frame data or key material. Captured only while enabled. */
++TRACE_EVENT(tx_ba_transition,
++	TP_PROTO(struct sta_info *sta, u16 tid, const char *phase, int result, u16 window),
++	TP_ARGS(sta, tid, phase, result, window),
++	TP_STRUCT__entry(
++		__field(u64, assoc)
++		__field(u16, aid)
++		__field(u16, tid)
++		__field(u16, window)
++		__field(u8, attempts)
++		__field(u8, ps)
++		__field(int, result)
++		__string(phase, phase)
++	),
++	TP_fast_assign(
++		__entry->assoc = READ_ONCE(sta->assoc_at);
++		__entry->aid = READ_ONCE(sta->sta.aid);
++		__entry->tid = tid;
++		__entry->window = window;
++		__entry->attempts = READ_ONCE(sta->ampdu_mlme.addba_req_num[tid]);
++		__entry->ps = test_sta_flag(sta, WLAN_STA_PS_STA) |
++			      (test_sta_flag(sta, WLAN_STA_PS_DRIVER) << 1) |
++			      (test_sta_flag(sta, WLAN_STA_PS_DELIVER) << 2);
++		__entry->result = result;
++		__assign_str(phase);
++	),
++	TP_printk("assoc=%llu aid=%u tid=%u phase=%s result=%d window=%u attempts=%u ps=%u",
++		  __entry->assoc, __entry->aid, __entry->tid, __get_str(phase),
++		  __entry->result, __entry->window, __entry->attempts, __entry->ps)
++);
+ 
+ #define MAXNAME		32
+ #define LOCAL_ENTRY	__array(char, wiphy_name, 32)
+--- a/net/mac80211/tx.c
++++ b/net/mac80211/tx.c
+@@ -34,6 +34,12 @@
+ #include "mesh.h"
+ #include "wep.h"
+ #include "wpa.h"
++#include "ap_ccmp.h"
++
++/* Private to the 6.12.115 mac80211 queue, consumed before driver handoff.
++ * Use a free control.flags bit, never the rate or DMA ownership union.
++ */
++#define TX_INTCFL_AP_SW_CCMP BIT(11)
+ #include "wme.h"
+ #include "rate.h"
+ 
+@@ -1194,8 +1200,22 @@
+ 		return;
+ 
+ 	tid = skb->priority & IEEE80211_QOS_CTL_TID_MASK;
+-	if (likely(sta->ampdu_mlme.tid_tx[tid]))
++	if (likely(rcu_access_pointer(sta->ampdu_mlme.tid_tx[tid])))
+ 		return;
++
++	/* A rejected agreement used to re-enter the start API for every
++	 * single packet. This hint can defer an automatic attempt, never
++	 * grant one. The locked check still owns the actual deadline.
++	 */
++	if (sdata->vif.type == NL80211_IFTYPE_AP) {
++		unsigned long after = READ_ONCE(sta->ampdu_mlme.auto_ba_after[tid]);
++
++		if ((after && time_before(jiffies, after)) ||
++		    test_sta_flag(sta, WLAN_STA_PS_STA) ||
++		    test_sta_flag(sta, WLAN_STA_PS_DRIVER) ||
++		    test_sta_flag(sta, WLAN_STA_PS_DELIVER))
++			return;
++	}
+ 
+ 	ieee80211_start_tx_ba_session(&sta->sta, tid, 0);
+ }
+@@ -3246,9 +3266,28 @@
+ 			(IEEE80211_KEY_FLAG_GENERATE_MMIC |
+ 			 IEEE80211_KEY_FLAG_PUT_MIC_SPACE);
+ 
+-		/* don't handle software crypto */
+-		if (!(build.key->flags & KEY_FLAG_UPLOADED_TO_HARDWARE))
+-			goto out;
++		if (!(build.key->flags & KEY_FLAG_UPLOADED_TO_HARDWARE)) {
++			/* Only AP QoS unicast with a real, immutable CCMP PTK.
++			 * Both software and device formats reserve the same IV;
++			 * software leaves PN ownership with ccmp_encrypt_skb().
++			 */
++			if (!ieee80211_ap_ccmp_key(build.key) || !sta->sta.wme ||
++			    build.key->sta != sta || build.key->sdata != sdata ||
++			    sdata->vif.type != NL80211_IFTYPE_AP || build.hdr_len != 26 ||
++			    ieee80211_vif_is_mld(&sdata->vif) || sta->sta.mlo ||
++			    !ieee80211_hw_check(&local->hw, TX_AMSDU) ||
++			    ieee80211_hw_check(&local->hw, TX_FRAG_LIST) ||
++			    ieee80211_hw_check(&local->hw, SUPPORTS_CLONED_SKBS) ||
++			    !local->ops->can_aggregate_in_amsdu ||
++			    gen_iv || iv_spc || mmic)
++				goto out;
++			/* This color is temporary queue metadata. ccmp_pn2hdr()
++			 * writes all eight bytes before the frame can leave.
++			 */
++			put_unaligned_le32(build.key->color, build.hdr + build.hdr_len);
++			build.ap_sw_ccmp = true;
++			iv_spc = true;
++		}
+ 
+ 		/* Key is being removed */
+ 		if (build.key->flags & KEY_FLAG_TAINTED)
+@@ -3533,6 +3572,17 @@
+ 	if (max_frags && nfrags > max_frags)
+ 		goto out;
+ 
++	/* An old head can outlive a key change. Never append to it across
++	 * the software/hardware boundary or a software rekey.
++	 */
++	if (fast_tx->ap_sw_ccmp !=
++	    !!(IEEE80211_SKB_CB(head)->control.flags & TX_INTCFL_AP_SW_CCMP))
++		goto out;
++	if (fast_tx->ap_sw_ccmp &&
++	    (skb_headlen(head) < 26 + IEEE80211_CCMP_HDR_LEN ||
++	     get_unaligned_le32(head->data + 26) != fast_tx->key->color))
++		goto out;
++
+ 	if (!drv_can_aggregate_in_amsdu(local, head, skb))
+ 		goto out;
+ 
+@@ -3594,6 +3644,38 @@
+  * Can be called while the sta lock is held. Anything that can cause packets to
+  * be generated will cause deadlock!
+  */
++static bool ieee80211_ap_ccmp_writable(struct ieee80211_tx_data *tx,
++				       struct sta_info *sta)
++{
++	struct sk_buff *skb = tx->skb;
++	struct ieee80211_hdr *hdr = (void *)skb->data;
++	struct ieee80211_tx_info *info = IEEE80211_SKB_CB(skb);
++
++	if (!ieee80211_ap_ccmp_key(tx->key) || tx->key->sta != sta ||
++	    tx->key->sdata != tx->sdata || tx->sdata->vif.type != NL80211_IFTYPE_AP ||
++	    tx->key != rcu_dereference(sta->ptk[sta->ptk_idx]) ||
++	    info->control.hw_key || skb_shared(skb) || skb_is_gso(skb) ||
++	    (info->flags & (IEEE80211_TX_INTFL_DONT_ENCRYPT |
++			    IEEE80211_TX_INTFL_RETRANSMISSION)) ||
++	    skb_headlen(skb) < 26 + IEEE80211_CCMP_HDR_LEN ||
++	    !ieee80211_is_data_qos(hdr->frame_control) ||
++	    !ieee80211_is_data_present(hdr->frame_control) ||
++	    !ieee80211_has_protected(hdr->frame_control) ||
++	    !ieee80211_has_fromds(hdr->frame_control) ||
++	    ieee80211_has_tods(hdr->frame_control) || ieee80211_has_order(hdr->frame_control) ||
++	    !ether_addr_equal(hdr->addr1, sta->sta.addr) ||
++	    !ether_addr_equal(hdr->addr2, tx->sdata->vif.addr) ||
++	    get_unaligned_le32(skb->data + 26) != tx->key->color)
++		return false;
++
++	if (skb_linearize(skb))
++		return false;
++	if ((skb_cloned(skb) || skb_tailroom(skb) < IEEE80211_CCMP_MIC_LEN) &&
++	    pskb_expand_head(skb, 0, IEEE80211_CCMP_MIC_LEN, GFP_ATOMIC))
++		return false;
++	return true;
++}
++
+ static ieee80211_tx_result
+ ieee80211_xmit_fast_finish(struct ieee80211_sub_if_data *sdata,
+ 			   struct sta_info *sta, u8 pn_offs,
+@@ -3603,13 +3685,25 @@
+ 	struct sk_buff *skb = tx->skb;
+ 	struct ieee80211_tx_info *info = IEEE80211_SKB_CB(skb);
+ 	struct ieee80211_hdr *hdr = (void *)skb->data;
++	bool sw = info->control.flags & TX_INTCFL_AP_SW_CCMP;
+ 	u8 tid = IEEE80211_NUM_TIDS;
++
++	if (sw) {
++		if (pn_offs || key != tx->key || !ieee80211_ap_ccmp_writable(tx, sta))
++			return TX_DROP;
++		hdr = (void *)skb->data;
++		info->control.flags &= ~TX_INTCFL_AP_SW_CCMP;
++	} else if (sdata->vif.type == NL80211_IFTYPE_AP &&
++		   ((key && !(key->flags & KEY_FLAG_UPLOADED_TO_HARDWARE)) ||
++		    (!key && ieee80211_has_protected(hdr->frame_control)))) {
++		return TX_DROP;
++	}
+ 
+ 	if (!ieee80211_hw_check(&tx->local->hw, HAS_RATE_CONTROL) &&
+ 	    ieee80211_tx_h_rate_ctrl(tx) != TX_CONTINUE)
+ 		return TX_DROP;
+ 
+-	if (key)
++	if (key && !sw)
+ 		info->control.hw_key = &key->conf;
+ 
+ 	dev_sw_netstats_tx_add(skb->dev, 1, skb->len);
+@@ -3636,6 +3730,9 @@
+ 	 */
+ 	sta->deflink.tx_stats.bytes[skb_get_queue_mapping(skb)] += skb->len;
+ 	sta->deflink.tx_stats.packets[skb_get_queue_mapping(skb)]++;
++
++	if (sw)
++		return ieee80211_ap_ccmp_finish(tx) ? TX_DROP : TX_CONTINUE;
+ 
+ 	if (pn_offs) {
+ 		u64 pn;
+@@ -3757,6 +3854,7 @@
+ 	info->flags = IEEE80211_TX_CTL_FIRST_FRAGMENT |
+ 		      IEEE80211_TX_CTL_DONTFRAG;
+ 	info->control.flags = IEEE80211_TX_CTRL_FAST_XMIT |
++			      (fast_tx->ap_sw_ccmp ? TX_INTCFL_AP_SW_CCMP : 0) |
+ 			      u32_encode_bits(IEEE80211_LINK_UNSPECIFIED,
+ 					      IEEE80211_TX_CTRL_MLO_LINK);
+ 
+@@ -3949,6 +4047,16 @@
+ 		goto begin;
+ 	}
+ 
++	/* An A-MSDU already in FQ can span a BA stop. Check the new
++	 * agreement before assigning sequence or PN. Never publish a pair
++	 * under a replacement agreement that disallows it.
++	 */
++	if ((info->control.flags & IEEE80211_TX_CTRL_AMSDU) &&
++	    test_bit(IEEE80211_TXQ_AMPDU, &txqi->flags) &&
++	    test_bit(IEEE80211_TXQ_NO_AMSDU, &txqi->flags)) {
++		ieee80211_free_txskb(&local->hw, skb);
++		goto begin;
++	}
+ 	if (test_bit(IEEE80211_TXQ_AMPDU, &txqi->flags))
+ 		info->flags |= (IEEE80211_TX_CTL_AMPDU |
+ 				IEEE80211_TX_CTL_DONTFRAG);
+--- a/net/mac80211/wpa.c
++++ b/net/mac80211/wpa.c
+@@ -21,6 +21,7 @@
+ #include "michael.h"
+ #include "tkip.h"
+ #include "aes_ccm.h"
++#include "ap_ccmp.h"
+ #include "aes_cmac.h"
+ #include "aes_gmac.h"
+ #include "aes_gcm.h"
+@@ -423,8 +424,28 @@
+ }
+ 
+ 
++/* Both paths share the same PN, AAD construction and resulting skb.
++ * Only the data transformation has a second implementation.
++ */
++static int ccmp_transform(struct ieee80211_key *key, struct sk_buff *skb,
++			  bool decrypt, u8 *b0, u8 *aad, u8 *data,
++			  size_t len, u8 *mic, unsigned int mic_len)
++{
++	if (key->conf.cipher == WLAN_CIPHER_SUITE_CCMP && key->u.ccmp.vector) {
++		int ret = ieee80211_ap_ccmp_data(key, skb, decrypt, b0, aad, data,
++						len, mic, mic_len);
++
++		if (ret != -EAGAIN)
++			return ret;
++	}
++	if (decrypt)
++		return ieee80211_aes_ccm_decrypt(key->u.ccmp.tfm, b0, aad,
++						 data, len, mic);
++	return ieee80211_aes_ccm_encrypt(key->u.ccmp.tfm, b0, aad, data, len, mic);
++}
++
+ static int ccmp_encrypt_skb(struct ieee80211_tx_data *tx, struct sk_buff *skb,
+-			    unsigned int mic_len)
++			    unsigned int mic_len, bool reserved)
+ {
+ 	struct ieee80211_hdr *hdr = (struct ieee80211_hdr *) skb->data;
+ 	struct ieee80211_key *key = tx->key;
+@@ -457,12 +478,20 @@
+ 	else
+ 		tail = mic_len;
+ 
+-	if (WARN_ON(skb_tailroom(skb) < tail ||
+-		    skb_headroom(skb) < IEEE80211_CCMP_HDR_LEN))
+-		return -1;
+-
+-	pos = skb_push(skb, IEEE80211_CCMP_HDR_LEN);
+-	memmove(pos, pos + IEEE80211_CCMP_HDR_LEN, hdrlen);
++	if (reserved) {
++		if (info->control.hw_key || len < IEEE80211_CCMP_HDR_LEN ||
++		    skb_tailroom(skb) < mic_len)
++			return -EINVAL;
++		len -= IEEE80211_CCMP_HDR_LEN;
++		pos = skb->data;
++	} else {
++		if (WARN_ON(skb_tailroom(skb) < tail ||
++			    skb_headroom(skb) < IEEE80211_CCMP_HDR_LEN))
++			return -1;
++
++		pos = skb_push(skb, IEEE80211_CCMP_HDR_LEN);
++		memmove(pos, pos + IEEE80211_CCMP_HDR_LEN, hdrlen);
++	}
+ 
+ 	/* the HW only needs room for the IV, but not the actual IV */
+ 	if (info->control.hw_key &&
+@@ -489,10 +518,21 @@
+ 	pos += IEEE80211_CCMP_HDR_LEN;
+ 	ccmp_special_blocks(skb, pn, b_0, aad,
+ 			    key->conf.flags & IEEE80211_KEY_FLAG_SPP_AMSDU);
+-	return ieee80211_aes_ccm_encrypt(key->u.ccmp.tfm, b_0, aad, pos, len,
+-					 skb_put(skb, mic_len));
+-}
+-
++	return ccmp_transform(key, skb, false, b_0, aad, pos, len,
++			      skb_put(skb, mic_len), mic_len);
++}
++
++
++/* tx->key was selected at dequeue. Keep exactly one PN allocator and
++ * the ordinary CCMP AAD/MIC path even if SIMD is unavailable now.
++ */
++int ieee80211_ap_ccmp_finish(struct ieee80211_tx_data *tx)
++{
++	if (!ieee80211_ap_ccmp_key(tx->key) ||
++	    IEEE80211_SKB_CB(tx->skb)->control.hw_key)
++		return -EINVAL;
++	return ccmp_encrypt_skb(tx, tx->skb, IEEE80211_CCMP_MIC_LEN, true);
++}
+ 
+ ieee80211_tx_result
+ ieee80211_crypto_ccmp_encrypt(struct ieee80211_tx_data *tx,
+@@ -503,7 +543,7 @@
+ 	ieee80211_tx_set_protected(tx);
+ 
+ 	skb_queue_walk(&tx->skbs, skb) {
+-		if (ccmp_encrypt_skb(tx, skb, mic_len) < 0)
++		if (ccmp_encrypt_skb(tx, skb, mic_len, false) < 0)
+ 			return TX_DROP;
+ 	}
+ 
+@@ -569,11 +609,10 @@
+ 			ccmp_special_blocks(skb, pn, b_0, aad,
+ 					    key->conf.flags & IEEE80211_KEY_FLAG_SPP_AMSDU);
+ 
+-			if (ieee80211_aes_ccm_decrypt(
+-				    key->u.ccmp.tfm, b_0, aad,
+-				    skb->data + hdrlen + IEEE80211_CCMP_HDR_LEN,
+-				    data_len,
+-				    skb->data + skb->len - mic_len))
++			if (ccmp_transform(key, skb, true, b_0, aad,
++					   skb->data + hdrlen + IEEE80211_CCMP_HDR_LEN,
++					   data_len, skb->data + skb->len - mic_len,
++					   mic_len))
+ 				return RX_DROP_U_MIC_FAIL;
+ 		}
+ 
+--- a/net/mac80211/wpa.h
++++ b/net/mac80211/wpa.h
+@@ -20,6 +20,8 @@
+ ieee80211_crypto_tkip_encrypt(struct ieee80211_tx_data *tx);
+ ieee80211_rx_result
+ ieee80211_crypto_tkip_decrypt(struct ieee80211_rx_data *rx);
++
++int ieee80211_ap_ccmp_finish(struct ieee80211_tx_data *tx);
+ 
+ ieee80211_tx_result
+ ieee80211_crypto_ccmp_encrypt(struct ieee80211_tx_data *tx,

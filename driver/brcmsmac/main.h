@@ -476,7 +476,7 @@ struct brcms_hardware {
 #include "ccmp_ssse3.h"
 
 /* SPDX-License-Identifier: ISC */
-/* RC1.2.3. One explicitly selected AP peer. Never expose key bytes via debugfs. */
+/* One non-preemptive hardware binding. Only SET_KEY can acquire it. */
 struct brcms_ccmp {
 	const struct ieee80211_key_conf *owner; /* compare only */
 	u64 retire, tx, rx, reject, wiped;
@@ -494,6 +494,7 @@ struct brcms_ccmp {
 	u8 addr[ETH_ALEN], peer, slot, last;
 	bool armed, ready, rx_on, want_sw, sw, scalar;
 	u64 sw_tx, sw_rx, sw_fail;
+	u64 lease_binds, lease_wait, lease_sw;
 };
 
 int brcms_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,

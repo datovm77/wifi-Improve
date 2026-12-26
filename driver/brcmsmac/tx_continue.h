@@ -75,6 +75,7 @@ struct brcms_cont_publication {
 
 struct brcms_cont_bank {
 	u32 assoc_generation, ba_generation, batch_cookie;
+	u32 retiring; /* scan hint only. Never proof of an empty slot. */
 	u8 origin, raw_member;
 	struct brcms_cont_member members[BRCMS_CONT_MEMBERS];
 };

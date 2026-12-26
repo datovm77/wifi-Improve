@@ -3310,8 +3310,8 @@ static void brcms_c_copyto_shm(struct brcms_c_info *wlc, uint offset,
 
 #include <linux/unaligned.h>
 // SPDX-License-Identifier: GPL-2.0-or-later
-/* Private AP data only: cc_frame has excluded A4, HT Control, A-MSDU,
- * management, other peers and key IDs. No allocation inside XMM ownership. */
+/* Private AP data only. No A4, HT Control, SPP, management or other peers.
+ * Validated TX pairs use the existing masked QoS TID. No allocation under XMM. */
 #include <asm/fpu/api.h>
 #include <asm/simd.h>
 
@@ -3379,7 +3379,9 @@ static int cc_sw_tx(struct brcms_c_info *w, struct sk_buff *skb)
 #define CC_TAG 1U /* no key. Zero is always invalid. */
 #define CC_SW 1U /* low bit of an epoch-bearing tag */
 
-/* AP down = bytes admitted for TX, up = successful D11 RX. Called with
+/* AP down/up are radio scheduling hints, separate from CCMP success
+ * counters. Include mac80211 traffic even when another peer owns D11.
+ * Called with
  * wl->lock at RX-list entry or TX admission, never during a DMA handoff. */
 static void cc_reset_load(struct brcms_ccmp *c, unsigned long now)
 {
@@ -3438,6 +3440,36 @@ static void cc_load(struct brcms_ccmp *c, unsigned long now)
 	}
 	c->tick = now;
 	c->down = c->up = 0;
+}
+
+/* Only estimate traffic. No key, peer, decryption or delivery decision
+ * depends on this hint. Software RX still requires mac80211 authentication.
+ * A positive D11 slot was already charged in cc_rx().
+ */
+static void cc_stack_load(struct brcms_c_info *w, const struct ieee80211_hdr *h,
+			  unsigned int len, bool tx)
+{
+	struct brcms_ccmp *c = &w->cc;
+	__le16 fc;
+
+	if (!c->adaptive || !c->rx_on || c->legacy_load || len < 24 + 16 ||
+	    !w->vif || w->vif->type != NL80211_IFTYPE_AP)
+		return;
+	fc = h->frame_control;
+	if (!ieee80211_is_data_present(fc) || !ieee80211_has_protected(fc) ||
+	    len < ieee80211_hdrlen(fc) + 16U || !is_valid_ether_addr(h->addr2))
+		return;
+	if (tx) {
+		if (!ieee80211_has_fromds(fc) || ieee80211_has_tods(fc) ||
+		    !ether_addr_equal(h->addr2, w->vif->addr) ||
+		    !is_valid_ether_addr(h->addr1))
+			return;
+		cc_load(c, jiffies);
+		c->down += len;
+	} else if (ieee80211_has_tods(fc) && !ieee80211_has_fromds(fc) &&
+		   ether_addr_equal(h->addr1, w->vif->addr)) {
+		c->up += len;
+	}
 }
 
 static bool cc_ready(struct brcms_c_info *w)
@@ -3559,6 +3591,34 @@ static int cc_bind(struct brcms_c_info *w, int slot)
 	return 0;
 }
 
+/* RCMTA[0] supports one verified address binding. Reassignment is a
+ * cold boundary for that binding, not a change of key within the old
+ * association. The D11 slot allocator still excludes every retired or
+ * quarantined slot. Never move an active PTK, even for a busier peer.
+ */
+static bool cc_change_peer(struct brcms_c_info *w, const struct ieee80211_sta *sta)
+{
+	const struct brcms_ccmp *c = &w->cc;
+	const struct brcms_tx_runtime *r = w->hw->txs.runtime;
+	const struct brcms_info *wl = w->wl;
+
+	lockdep_assert_held(&wl->lock);
+	if (!c->used || ether_addr_equal(sta->addr, c->addr))
+		return true; /* initial binding or the existing rekey contract */
+	if (c->owner || c->slot || c->rx_on || c->sw || c->retire ||
+	    c->peer >= BRCMS_STREAM_PEERS || !r || r->native_queue_unknown ||
+	    r->native_queued || r->native_inflight || r->pull_active ||
+	    r->grant.state != BRCMS_GRANT_IDLE || w->hw->txs.in_batch ||
+	    brcms_core_pending(w->hw) || !dma_native_drained(w->hw))
+		return false;
+
+	/* A retained detached slot can still own a CONT transaction. */
+	if (wl->stream_peers[c->peer].used &&
+	    wl->stream_assoc_generation[c->peer] == c->assoc)
+		return false;
+	return true;
+}
+
 int brcms_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
 	      struct ieee80211_vif *vif, struct ieee80211_sta *sta,
 	      struct ieee80211_key_conf *k)
@@ -3590,15 +3650,19 @@ int brcms_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
 			brcms_cc_wipe(w);
 		goto out;
 	}
-	if (cmd != SET_KEY || !cc_ready(w) || !c->armed || c->owner ||
-	    c->used >= 0x7fffffffU || vif != w->vif || vif->type != NL80211_IFTYPE_AP ||
-	    !sta || !ether_addr_equal(sta->addr, c->addr) || !wl->stream_peers ||
+	if (cmd != SET_KEY || !cc_ready(w) || !c->armed ||
+	    c->used >= 0x7fffffffU || !vif || vif != w->vif || vif->type != NL80211_IFTYPE_AP ||
+	    !sta || !is_valid_ether_addr(sta->addr) || !wl->stream_peers ||
 	    !(k->flags & IEEE80211_KEY_FLAG_PAIRWISE) ||
 	    (k->flags & (IEEE80211_KEY_FLAG_RX_MGMT | IEEE80211_KEY_FLAG_SPP_AMSDU |
 			 IEEE80211_KEY_FLAG_NO_AUTO_TX)) ||
 	    k->cipher != WLAN_CIPHER_SUITE_CCMP || k->keyidx || k->keylen != 16 ||
 	    k->iv_len != 8 || k->icv_len != 8)
 		goto out;
+	if (c->owner) {
+		c->lease_sw++;
+		goto out;
+	}
 	for (i = 0; i < BRCMS_STREAM_PEERS; i++)
 		if (wl->stream_peers[i].used && !wl->stream_peers[i].detached &&
 		    wl->stream_peers[i].tx.sta == sta)
@@ -3612,6 +3676,11 @@ int brcms_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
 		brcms_cc_wipe(w);
 	if (!cc_ready(w))
 		goto out;
+	if (!cc_change_peer(w, sta)) {
+		c->lease_wait++;
+		goto out; /* no live reassignment; keep software on this key */
+	}
+	ether_addr_copy(c->addr, sta->addr);
 	c->used++;
 	c->slot = cc_allocate(c);
 	c->sw = c->slot == CC_END;
@@ -3630,6 +3699,8 @@ int brcms_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
 	c->vif = wl->cont_vif_generation;
 	c->assoc = wl->stream_assoc_generation[i];
 	c->owner = k;
+	if (c->rx_on)
+		c->lease_binds++;
 	k->hw_key_idx = c->slot;
 	k->flags |= IEEE80211_KEY_FLAG_GENERATE_IV | IEEE80211_KEY_FLAG_SW_MGMT_TX;
 	k->flags |= IEEE80211_KEY_FLAG_RESERVE_TAILROOM;
@@ -3639,7 +3710,7 @@ out:
 }
 
 static bool cc_frame(struct brcms_c_info *w, struct ieee80211_hdr *h,
-		     unsigned int len, bool tx)
+		     unsigned int len, bool tx, bool allow_pair)
 {
 	__le16 fc = h->frame_control;
 	unsigned int n = ieee80211_hdrlen(fc);
@@ -3649,7 +3720,7 @@ static bool cc_frame(struct brcms_c_info *w, struct ieee80211_hdr *h,
 	    ieee80211_has_fromds(fc) != tx || ieee80211_has_tods(fc) == tx ||
 	    !ether_addr_equal(tx ? h->addr1 : h->addr2, w->cc.addr) ||
 	    !ether_addr_equal(tx ? h->addr2 : h->addr1, w->vif->addr) ||
-	    (ieee80211_is_data_qos(fc) &&
+	    (!allow_pair && ieee80211_is_data_qos(fc) &&
 	     (*ieee80211_get_qos_ctl(h) & IEEE80211_QOS_CTL_A_MSDU_PRESENT)))
 		return false;
 	iv = (const u8 *)h + n;
@@ -3673,16 +3744,28 @@ bool brcms_cc_admit(struct brcms_c_info *w, struct sk_buff *skb)
 	    ((ti->flags & IEEE80211_TX_INTFL_RETRANSMISSION) ||
 	     (c->owner && !ti->control.hw_key)))
 		goto drop;
-	if (!ti->control.hw_key)
+	if (!ti->control.hw_key) {
+		cc_stack_load(w, h, skb->len, true);
 		return true;
+	}
 	if (c->owner != ti->control.hw_key || !brcms_cc_live(w, c->slot) ||
-	    !cc_frame(w, h, skb->len, true))
+	    !cc_frame(w, h, skb->len, true, true))
 		goto drop;
+	if (ieee80211_is_data_qos(h->frame_control) &&
+	    (*ieee80211_get_qos_ctl(h) & IEEE80211_QOS_CTL_A_MSDU_PRESENT)) {
+		if (!(ti->control.flags & IEEE80211_TX_CTRL_AMSDU) ||
+		    *ieee80211_get_qos_ctl(h) != IEEE80211_QOS_CTL_A_MSDU_PRESENT ||
+		    !brcms_pack_body(h, skb->len))
+			goto drop;
+	} else if (ti->control.flags & IEEE80211_TX_CTRL_AMSDU) {
+		goto drop;
+	}
 	if (c->adaptive && c->rx_on) {
 		cc_load(c, jiffies);
 		c->down += skb->len;
 	}
-	if (c->sw || (ti->flags & IEEE80211_TX_CTL_AMPDU)) {
+	if (c->sw || (ti->flags & IEEE80211_TX_CTL_AMPDU) ||
+	    (ti->control.flags & IEEE80211_TX_CTRL_AMSDU)) {
 		if (cc_sw_tx(w, skb)) {
 			c->sw_fail++;
 			goto drop;
@@ -3710,8 +3793,13 @@ bool brcms_cc_revoked(struct brcms_c_info *w, struct sk_buff *skb, unsigned int 
 	    skb->len < prefix + 24 || skb_is_nonlinear(skb))
 		return false;
 	h = (void *)(skb->data + prefix);
+	/* Every nonzero driver epoch is globally unique for this boot.
+	 * A stale driver-owned frame must not become admissible merely
+	 * because the hardware's address binding has since changed. Pure
+	 * mac80211 ciphertext (epoch zero) is scoped to its own receiver.
+	 */
 	if (!ieee80211_is_data(h->frame_control) || !ieee80211_has_protected(h->frame_control) ||
-	    !ether_addr_equal(h->addr1, c->addr) || !cc_ready(w))
+	    (!epoch && !ether_addr_equal(h->addr1, c->addr)) || !cc_ready(w))
 		return false;
 	c->revoked++;
 	return true;
@@ -3732,14 +3820,14 @@ bool brcms_cc_publish(struct brcms_c_info *w, struct sk_buff *skb)
 	if (slot && (tag & CC_SW))
 		return !ctl && brcms_cc_live(w, slot) &&
 		       skb->len >= TXOFF + ieee80211_hdrlen(h->frame_control) + 16U &&
-		       cc_frame(w, h, skb->len - TXOFF, true);
+		       cc_frame(w, h, skb->len - TXOFF, true, true);
 	if (!slot)
 		return !ctl && !(w->cc.owner && skb->len >= TXOFF + 24 &&
 			ieee80211_is_data(h->frame_control) && ieee80211_has_protected(h->frame_control) &&
 			ether_addr_equal(h->addr1, w->cc.addr));
 	if ((IEEE80211_SKB_CB(skb)->flags & IEEE80211_TX_CTL_AMPDU) ||
 	    ctl != ((slot << TXC_SECKEY_SHIFT) | WSEC_ALGO_AES) ||
-	    w->cc.sw || !brcms_cc_live(w, slot) || !cc_frame(w, h, skb->len - TXOFF, true) ||
+	    w->cc.sw || !brcms_cc_live(w, slot) || !cc_frame(w, h, skb->len - TXOFF, true, false) ||
 	    memcmp(d->IV, (u8 *)h + ieee80211_hdrlen(h->frame_control), 8))
 		return false;
 	w->cc.tx++; /* passed preflight, NOT an ACK or a completed submission */
@@ -3756,7 +3844,7 @@ static int cc_rx(struct brcms_c_info *w, struct ieee80211_hdr *h, int len, u16 s
 	if (status & RXS_DECERR)
 		return -1;
 	if (c->sw && !(status & (RXS_DECATMPT | RXS_FCSERR)) &&
-	    brcms_cc_live(w, c->slot) && cc_frame(w, h, len, false)) {
+	    brcms_cc_live(w, c->slot) && cc_frame(w, h, len, false, false)) {
 		int err = cc_sw_packet(w, h, len, false);
 		if (err == -EAGAIN)
 			return 0; /* no changes, let mac80211 authenticate */
@@ -3770,7 +3858,7 @@ static int cc_rx(struct brcms_c_info *w, struct ieee80211_hdr *h, int len, u16 s
 	if (!(status & RXS_DECATMPT) || slot < CC_FIRST)
 		return 0; /* ciphertext: mac80211 must authenticate it */
 	if ((status & RXS_FCSERR) || !c->rx_on || !brcms_cc_live(w, slot) ||
-	    !cc_frame(w, h, len, false))
+	    !cc_frame(w, h, len, false, false))
 		return -1;
 	c->rx++;
 	if (c->adaptive)
@@ -3779,7 +3867,7 @@ static int cc_rx(struct brcms_c_info *w, struct ieee80211_hdr *h, int len, u16 s
 }
 
 // SPDX-License-Identifier: ISC
-/* Scope is fixed at build time. Root can opt out for future associations. */
+/* The control address is checked under the same lock as the active lease. */
 static int cc_show(struct seq_file *seq, void *unused)
 {
 	struct brcms_c_info *w = seq->private;
@@ -3816,9 +3904,13 @@ static ssize_t cc_write(struct file *file, const char __user *buf, size_t len, l
 	if (!capable(CAP_SYS_ADMIN) || len != sizeof(arg) ||
 	    copy_from_user(arg, buf, len) || (arg[0] != 'A' && arg[0] != 'S' && arg[0] != 'V' &&
 	     arg[0] != 'F' && arg[0] != 'O' && arg[0] != 'D' && arg[0] != 'L') ||
-	    !is_valid_ether_addr(arg+1) || !ether_addr_equal(w->cc.addr, arg+1))
+	    !is_valid_ether_addr(arg+1))
 		return -EINVAL;
 	spin_lock_bh(&w->wl->lock);
+	if (!ether_addr_equal(w->cc.addr, arg + 1)) {
+		spin_unlock_bh(&w->wl->lock);
+		return -ESTALE;
+	}
 	if (arg[0] == 'F' || arg[0] == 'O' || arg[0] == 'D' || arg[0] == 'L') {
 		cc_load_mode(&w->cc, arg[0], jiffies);
 	} else {
@@ -3834,8 +3926,11 @@ static const struct file_operations cc_ops = {
 	.write = cc_write, .llseek = seq_lseek, .release = single_release,
 };
 
+DEFINE_SHOW_ATTRIBUTE(brcms_pack);
+
 void brcms_cc_debug(struct brcms_pub *pub)
 {
+	debugfs_create_file("pack_state", 0400, pub->dbgfs_dir, pub->wlc, &brcms_pack_fops);
 	debugfs_create_file("ccmp_hw", 0600, pub->dbgfs_dir, pub->wlc, &cc_ops);
 }
 
@@ -8733,6 +8828,8 @@ brcms_c_recvctl(struct brcms_c_info *wlc, struct d11rxhdr *rxh,
 	len_mpdu = p->len - D11_PHY_HDR_LEN - FCS_LEN;
 	skb_pull(p, D11_PHY_HDR_LEN);
 	__skb_trim(p, len_mpdu);
+	if (!slot && !(rxh->RxStatus1 & (RXS_FCSERR | RXS_DECERR | RXS_DECATMPT)))
+		cc_stack_load(wlc, (void *)p->data, len_mpdu, false);
 
 	/* unmute transmit */
 	if (wlc->hw->suspended_fifos) {
@@ -9284,6 +9381,13 @@ static void brcms_c_recv(struct brcms_c_info *wlc, struct sk_buff *p)
 	if (len >= D11_PHY_HDR_LEN + ieee80211_hdrlen(h->frame_control) +
 	    FCS_LEN)
 		brcms_rxba_note(wlc, h, rxh);
+	/* RX load can only suppress new packing. Do not use an
+	 * unauthenticated header to grant any permission or mark a peer.
+	 */
+	if (len >= 800 && !(rxh->RxStatus1 & (RXS_FCSERR | RXS_DECERR)) &&
+	    ieee80211_is_data_present(h->frame_control) && ieee80211_has_tods(h->frame_control) &&
+	    wlc->vif && ether_addr_equal(h->addr1, wlc->vif->addr))
+		brcms_pack_upload(wlc->wl);
 	brcms_c_recvctl(wlc, rxh, p);
 	return;
 
@@ -9569,10 +9673,10 @@ int brcms_c_init(struct brcms_c_info *wlc, bool mute_tx,
 		core->bus->chipinfo.rev == 1 && wlc->hw->corerev == 23 &&
 		wlc->ucode_rev == ((666 << 16) | 2) &&
 		brcms_b_read_shm(wlc->hw, M_SECRXKEYS_PTR) == CC_KTP / 2;
-	memcpy(wlc->cc.addr, ((const u8[]){0,0,0,0,0,0}), ETH_ALEN);
+	eth_zero_addr(wlc->cc.addr);
 	wlc->cc.adaptive = true;
 	cc_reset_load(&wlc->cc, jiffies);
-	wlc->cc.armed = is_valid_ether_addr(wlc->cc.addr);
+	wlc->cc.armed = wlc->cc.ready;
 	/* ..now really unleash hell (allow the MAC out of suspend) */
 	brcms_c_enable_mac(wlc);
 

@@ -27,6 +27,7 @@
 #include "led.h"
 #include "scb.h"
 #include "tx_continue.h"
+#include "burst.h"
 
 struct ieee80211_tx_info;
 /*
@@ -75,10 +76,20 @@ struct brcms_firmware {
 #define BRCMS_EXP_TX16_BATCH 32
 #define BRCMS_EXP_STREAM_BUDGET 1048576
 #define BRCMS_EXP_MAX_OWNED (BRCMS_EXP_TX16_LIMIT + BRCMS_EXP_TX16_BATCH)
+/* A deferred start owns no frame, credit, callback pointer or key.
+ * Generation checks precede every asynchronous handoff to mac80211.
+ */
+struct brcms_ba_start {
+	unsigned long expires;
+	u32 assoc, ba, vif;
+};
+
 struct brcms_exp_tx4 {
+ struct brcms_ba_start start;
  u8 tid; /* Immutable diagnostic selection: ordinary BE=0 or legacy probe=3. */
  struct ieee80211_sta *sta;
  struct sk_buff *pending[BRCMS_EXP_TX16_LIMIT];
+ u64 large_slots; /* only [raw_head, raw_head + n_pending) is live */
  struct sk_buff *sleep_retry[BRCMS_EXP_TX16_BATCH];
  /* CPU-owned held retries, FIFO order under wl->lock. */
  u8 sleep_fifo[BRCMS_EXP_TX16_BATCH], sleep_head, n_sleep_retry;
@@ -105,7 +116,7 @@ struct brcms_exp_tx4 {
  u16 batch_ssn;
  u32 cookie, owner_generation, orphan_dma_pending, orphan_dma_terminal;
  u64 owner_block_since_ns;
- unsigned long held_deadline;
+ unsigned long held_deadline, sleep_cutoff;
  struct scb *scb;
  bool quiescing;
  u32 completed, acked;
@@ -134,6 +145,7 @@ struct brcms_pull_token {
 
 struct brcms_exp_peer {
  struct brcms_exp_tx4 tx;
+ struct brcms_pack pack;
  u32 ba_generation; /* per-association BA identity, outside tx reset */
  u64 ps_generation; /* sleep/awake identity, outside BA reset; never wraps */
  /* One PS-Poll service period. No borrowed core pointer crosses a worker. */
@@ -202,6 +214,9 @@ struct brcms_info {
 	struct sk_buff_head stream_quarantine;
 	struct work_struct stream_drain;
 	struct wiphy_work cont_notify;
+	struct wiphy_delayed_work ba_work;
+	struct brcms_pack_radio pack_radio;
+	u64 ba_waits, ba_ready, ba_expired;
 	struct work_struct core_relay;
 	struct wiphy_work core_work;
 	u8 wake_mask, wake_first, producers;

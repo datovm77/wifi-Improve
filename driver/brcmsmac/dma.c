@@ -2401,7 +2401,8 @@ int dma_fid_status_prepare(struct dma_pub *pub, struct tx_status *txs,
 	bool native = wlc && brcms_txs_completion_service(wlc->hw);
 	bool reusable = native && (brcms_txs_service_profile(wlc->hw) || brcms_txs_continuous_profile(wlc->hw));
 
-	bool group = wlc && !wlc->cc.scalar && brcms_txs_continuous_profile(wlc->hw);
+	bool group = wlc && (wlc->cc.adaptive || !wlc->cc.scalar) &&
+		     brcms_txs_continuous_profile(wlc->hw);
 	memset(done, 0, sizeof(*done));
 	done->reusable = reusable;
 	if (!wlc)
@@ -3714,6 +3715,11 @@ int dma_tx4_submit(struct dma_pub *pub, struct sk_buff *frames[],
 	}
 	brcms_c_ampdu_finalize(s);
 	if (di->fid_ring) {
+		struct brcms_info *wl = s->wlc->wl;
+		struct brcms_exp_peer *peer = wl->stream_build_peer;
+		u32 bytes = s->dma_len;
+		u8 large = s->large;
+
 		*last_mcs = ((u8 *)((struct d11txh *)frames[0]->data + 1))[0] & MIMO_PLCP_MCS_MASK;
 		for (i = 0; i < count; i++) {
 			struct sk_buff *removed = skb_dequeue(&s->skb_list);
@@ -3723,6 +3729,9 @@ int dma_tx4_submit(struct dma_pub *pub, struct sk_buff *frames[],
 		ret = dma_fid_publish(di, frames, count, sta, cookie);
 		if (ret)
 			goto undo_session;
+		/* No reads of frames or tx_info after ownership transfer. */
+		if (peer && &peer->scb == scb && peer->tx.sta == sta)
+			brcms_pack_commit(wl, peer, cookie, count, bytes, large, *last_mcs);
 		brcms_c_ampdu_reset_session(s, s->wlc);
 		return count;
 	}

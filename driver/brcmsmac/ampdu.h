@@ -39,7 +39,9 @@ struct brcms_ampdu_session {
 	unsigned max_ampdu_len;
 	u16 max_ampdu_frames;
 	u16 ampdu_len;
-	u16 dma_len;
+	u32 dma_len; /* D11/PLCP prefixes are not part of the 16-bit wire length */
+	u32 pack_limit;
+	u8 large;
 };
 
 /* BA retry slots are indexed by sequence within one station and TID. */

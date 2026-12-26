@@ -43,7 +43,7 @@ brcmsmac-y := \
 	brcms_trace_events.o \
 	debug.o
 
-brcmsmac-y += ccmp_ssse3.o
+brcmsmac-y += ccmp_ssse3.o burst.o
 CFLAGS_ccmp_ssse3.o += -mssse3 -mno-avx
 brcmsmac-$(CONFIG_BRCMSMAC_LEDS) += led.o
 

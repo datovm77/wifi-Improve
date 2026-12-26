@@ -896,8 +896,10 @@ static void brcms_free(struct brcms_info *wl)
 		brcms_pull_close(wl);
 		brcms_core_quiesce(wl);
 		brcms_continuous_stop_owners(wl);
-		if (wl->cont_notify_initialized)
+		if (wl->cont_notify_initialized) {
+			wiphy_delayed_work_cancel(wl->wiphy, &wl->ba_work);
 			wiphy_work_cancel(wl->wiphy, &wl->cont_notify);
+		}
 		wiphy_unlock(wl->wiphy);
 	}
 	/* free ucode data */
@@ -943,7 +945,7 @@ static void brcms_free(struct brcms_info *wl)
 #endif
 		kfree(t);
 	}
-	kfree(wl->stream_peers);
+	kvfree(wl->stream_peers);
 	wl->stream_peers = NULL;
 }
 
@@ -2435,6 +2437,7 @@ static void brcms_cont_running_begin(struct brcms_info *wl,
 	s->raw_left = e->n_pending;
 	s->reserves_lease = true;
 	s->state = BRCMS_CONT_DRAINING;
+	e->start.expires = 0;
 	e->started = e->operational = false;
 	p->sgi40_eligible = false;
 	brcms_pipeline_unblock(wl, e);
@@ -2691,6 +2694,7 @@ static void brcms_cont_begin(struct brcms_info *wl, struct brcms_exp_peer *p)
 	s->raw_ordinal = 0;
 	s->reserves_lease = true;
 	s->state = BRCMS_CONT_DRAINING;
+	e->start.expires = 0;
 	e->started = e->operational = false;
 	p->sgi40_eligible = false;
 	brcms_pipeline_unblock(wl, e);
@@ -2894,11 +2898,12 @@ void brcms_stream_reap_quiesced(struct brcms_c_info *wlc)
 
 	if (!wl->experimental_tx4_enabled || !wl->stream_peers)
 		return;
-	for (i = 0; i < BRCMS_STREAM_PEERS; i++) {
+	for (i = 0; i < brcms_peer_span(wl); i++) {
 		struct brcms_exp_peer *p = &wl->stream_peers[i];
 		if (!p->used)
 			continue;
-		brcms_cont_reap_bank(wlc, p);
+		if (p->cont_bank.retiring)
+			brcms_cont_reap_bank(wlc, p);
 		if (p->tx.quiescing)
 			brcms_stream_finish_quiesce(wl, p);
 		else if (p->cont_stop.state == BRCMS_CONT_DRAINING)
@@ -3202,6 +3207,7 @@ void brcms_exp_tx4_note(struct brcms_c_info *wlc, struct brcms_exp_tx4 *e,
 	e->terminal_total += e->inflight;
 	stream_acked[e->slot] = e->ack_total;
 	stream_failed[e->slot] = e->failed;
+	brcms_pack_terminal(wl, p);
 	brcms_stream_diag_terminal(e);
 	brcms_pipeline_record(wl, e, 2, 0, 0);
 	e->submitted = false;
@@ -3284,6 +3290,19 @@ brcms_stream_retry_member(struct brcms_c_info *wlc, struct brcms_exp_tx4 *e,
 	return m;
 }
 
+/* Cover one delayed listen opportunity (100 TU plus scheduling
+ * margin). Set once per logical batch. Reposts and subsequent sleep
+ * notifications cannot buy another interval for the same frames.
+ */
+static void brcms_stream_sleep_bound(struct brcms_exp_tx4 *e, unsigned long now)
+{
+	if (!e->sleep_cutoff)
+		e->sleep_cutoff = e->held_deadline ?:
+			((now + msecs_to_jiffies(150)) ?: 1);
+	if (!e->held_deadline || time_before(e->sleep_cutoff, e->held_deadline))
+		e->held_deadline = e->sleep_cutoff;
+}
+
 static bool brcms_stream_defer_prepared(struct brcms_c_info *wlc,
 				       struct brcms_exp_tx4 *e,
 				       struct sk_buff *skb, u8 fifo)
@@ -3311,8 +3330,7 @@ static bool brcms_stream_defer_prepared(struct brcms_c_info *wlc,
 	e->n_sleep_retry++;
 	if (e->ps_sleeping) {
 		e->sleep_deferred++;
-		if (!e->held_deadline)
-			e->held_deadline = jiffies + msecs_to_jiffies(100);
+		brcms_stream_sleep_bound(e, jiffies);
 	}
 	return true;
 bad:
@@ -3529,11 +3547,17 @@ static void brcms_ops_sta_notify(struct ieee80211_hw *hw,
 			batchgap3_terminal_ns = 0;
 			batchgap3_dispatch_ns = 0;
 		}
-		if (p->tx.ps_sleeping)
+		if (p->tx.ps_sleeping) {
+			brcms_pack_pause(p);
 			p->tx.ps_entries++;
+		}
 		else {
 			u64 request_ns = diag ? ktime_get_ns() : 0;
-			bool queued = brcms_stream_queue(wl);
+			bool queued;
+
+			if (before)
+				brcms_pack_wake(p);
+			queued = brcms_stream_queue(wl);
 			if (before)
 				brcms_pull_schedule(wl->wlc);
 			if (diag)
@@ -3554,6 +3578,8 @@ static void brcms_stream_quiesce(struct brcms_info *wl,
 {
 	struct brcms_exp_tx4 *e = &p->tx;
 	int native_removed = 0;
+
+	e->start.expires = 0;
 	if (detached && !p->detached && e->sta) {
 		native_removed = dma_native_cancel_sta(wl->wlc->hw, e->sta);
 		if (native_removed < 0)
@@ -3655,6 +3681,7 @@ static void brcms_stream_publish_commit(struct brcms_info *wl,
 			e->raw_head = (e->raw_head + 1) % BRCMS_EXP_TX16_LIMIT;
 		}
 		e->n_pending -= ret;
+		e->sleep_cutoff = 0; /* first publication of a new batch */
 		e->posted += ret;
 		e->inflight = ret;
 		e->completed = e->acked = 0;
@@ -3706,7 +3733,7 @@ static int brcms_stream_fresh_submit(struct brcms_info *wl,
 	int ret;
 
 	n = min_t(unsigned int, e->n_pending,
-		min_t(unsigned int, BRCMS_EXP_TX16_BATCH, e->buf_size));
+		min_t(unsigned int, brcms_pack_limit(p), e->buf_size));
 	for (k = 0; k < n; k++) {
 		struct ieee80211_hdr *h;
 		batch[k] = e->pending[(e->raw_head + k) % BRCMS_EXP_TX16_LIMIT];
@@ -4198,9 +4225,16 @@ int brcms_pull_reserve(struct brcms_info *wl, u16 slot, u16 tid, bool raw,
 		if (p->tx.n_pending > BRCMS_EXP_TX16_LIMIT || p->tx.raw_head >= BRCMS_EXP_TX16_LIMIT ||
 		    p->tx.raw_tail >= BRCMS_EXP_TX16_LIMIT)
 			return brcms_pull_fault(wl, "core dequeue raw capacity identity");
-		limit = min_t(unsigned int, BRCMS_EXP_TX16_BATCH, p->tx.buf_size);
+		limit = min_t(unsigned int, brcms_pack_limit(p), p->tx.buf_size);
 		if (!limit || p->tx.n_pending >= limit)
 			return -EAGAIN;
+		if (p->tx.large_slots && p->tx.n_pending) {
+			u64 mask = BIT_ULL(p->tx.n_pending) - 1;
+			u64 large = ror64(p->tx.large_slots, p->tx.raw_head) & mask;
+
+			if (p->tx.n_pending + hweight64(large) >= limit)
+				return -EAGAIN;
+		}
 	}
 	if (r->pull_serial == ~(u64)0)
 		return brcms_pull_fault(wl, "core dequeue serial exhausted");
@@ -4327,6 +4361,14 @@ static void brcms_ops_tx_locked(struct ieee80211_hw *hw,
 		if (!experimental_43224_stream_daily &&
 		    e->accepted >= BRCMS_EXP_STREAM_BUDGET)
 			goto fail;
+		/* Charge a full pair twice against prefetch. The bitmap records
+		 * storage shape only; ownership stays in the existing ring.
+		 */
+		BUILD_BUG_ON(BRCMS_EXP_TX16_LIMIT != 64);
+		if (skb->len > 2000)
+			e->large_slots |= BIT_ULL(e->raw_tail);
+		else if (e->large_slots)
+			e->large_slots &= ~BIT_ULL(e->raw_tail);
 		e->pending[e->raw_tail] = skb;
 		e->raw_tail = (e->raw_tail + 1) % BRCMS_EXP_TX16_LIMIT;
 		e->n_pending++;
@@ -5400,6 +5442,7 @@ static void brcms_ops_stop(struct ieee80211_hw *hw, bool suspend)
 	spin_lock_bh(&wl->lock);
 	wl->core_rx_closed = true;
 	spin_unlock_bh(&wl->lock);
+	wiphy_delayed_work_cancel(wl->wiphy, &wl->ba_work);
 	wiphy_work_cancel(wl->wiphy, &wl->cont_notify);
 	spin_lock_bh(&wl->lock);
 	if (wl->wlc)
@@ -5536,6 +5579,7 @@ brcms_ops_remove_interface(struct ieee80211_hw *hw, struct ieee80211_vif *vif)
 	spin_lock_bh(&wl->lock);
 	brcms_core_block_locked(wl);
 	spin_unlock_bh(&wl->lock);
+	wiphy_delayed_work_cancel(wl->wiphy, &wl->ba_work);
 	wiphy_work_cancel(wl->wiphy, &wl->cont_notify);
 	spin_lock_bh(&wl->lock);
 	if (brcms_txs_capture_active(wl->wlc->hw))
@@ -5982,6 +6026,86 @@ static int brcms_ops_sta_state(struct ieee80211_hw *hw,
  return 0;
 }
 
+/* mac80211 has stopped just this TXQ and fixed the SSN. While an older
+ * ordinary packet is still waiting for DMA/report completion, keep the
+ * queue stopped via the regular DELAY_ADDBA contract. Never wait inside
+ * ampdu_action: the wiphy mutex must be available for CORE to retire it.
+ */
+static bool brcms_ba_outstanding(struct brcms_info *wl, struct brcms_exp_tx4 *e)
+{
+	struct brcms_hardware *hw = wl->wlc->hw;
+
+	lockdep_assert_held(&wl->lock);
+	return dma_native_before_pending(hw, e->sta, e->slot,
+					 wl->stream_assoc_generation[e->slot],
+					 hw->txs.runtime->native_enqueue_serial) ||
+	       brcms_core_report_pending(hw, e->slot, 0) ||
+	       brcms_pull_pending(wl->wlc, e->slot, 0);
+}
+
+static void brcms_ba_work(struct wiphy *wiphy, struct wiphy_work *work)
+{
+	struct brcms_info *wl = container_of(work, struct brcms_info, ba_work.work);
+	bool again = false;
+	unsigned int i;
+
+	lockdep_assert_wiphy(wiphy);
+	spin_lock_bh(&wl->lock);
+	for (i = 0; wl->stream_peers && i < wl->stream_span; i++) {
+		struct brcms_exp_peer *p = &wl->stream_peers[i];
+		struct brcms_exp_tx4 *e = &p->tx;
+		struct brcms_ba_start *s = &e->start;
+		struct ieee80211_sta *sta;
+		struct ieee80211_vif *vif;
+		bool stop;
+		u8 tid;
+
+		if (!s->expires)
+			continue;
+		if (!p->used || p->detached || e->quiescing || e->slot != i ||
+		    !e->started || e->operational || !e->sta || e->scb != &p->scb ||
+		    p->cont_stop.state != BRCMS_CONT_IDLE ||
+		    !wl->wlc || !wl->wlc->vif || !s->vif ||
+		    s->assoc != wl->stream_assoc_generation[i] ||
+		    s->vif != wl->cont_vif_generation || s->ba != p->ba_generation) {
+			s->expires = 0; /* never call through a stale STA */
+			continue;
+		}
+
+		stop = time_after_eq(jiffies, s->expires) || !p->authorized ||
+		       !wl->experimental_ht40_active || wl->stream_stopping ||
+		       wl->stream_fault || wl->tearing_down || !wl->pub->up ||
+		       !brcms_txs_publish_allowed(wl->wlc->hw) ||
+		       !wl->wlc->hw->txs.runtime;
+		if (!stop && (p->ps.phase || e->ps_sleeping ||
+			      brcms_ba_outstanding(wl, e))) {
+			again = true;
+			continue;
+		}
+		tid = e->tid;
+		sta = e->sta;
+		vif = wl->wlc->vif;
+		s->expires = 0;
+		if (stop)
+			wl->ba_expired++;
+		else
+			wl->ba_ready++;
+
+		/* Station removal, STOP and interface teardown need this same
+		 * wiphy lock. No perimeter lock enters mac80211.
+		 */
+		spin_unlock_bh(&wl->lock);
+		if (stop)
+			ieee80211_stop_tx_ba_session(sta, tid);
+		else
+			ieee80211_start_tx_ba_cb_irqsafe(vif, sta->addr, tid);
+		spin_lock_bh(&wl->lock);
+	}
+	spin_unlock_bh(&wl->lock);
+	if (again)
+		wiphy_delayed_work_queue(wiphy, &wl->ba_work, 1);
+}
+
 static int
 brcms_ops_ampdu_action(struct ieee80211_hw *hw,
 		    struct ieee80211_vif *vif,
@@ -6014,6 +6138,7 @@ brcms_ops_ampdu_action(struct ieee80211_hw *hw,
 	if (wl->experimental_tx4_enabled) {
 		struct brcms_exp_peer *p;
 		struct brcms_exp_tx4 *e;
+		bool delay = false;
 		int result = 0;
 		if (action == IEEE80211_AMPDU_RX_START)
 			return brcms_rxba_start(wl, vif, params);
@@ -6036,14 +6161,24 @@ brcms_ops_ampdu_action(struct ieee80211_hw *hw,
 			goto multi_out;
 		switch (action) {
 		case IEEE80211_AMPDU_TX_START:
-			if (brcms_txs_continuous_profile(wl->wlc->hw) &&
-			    dma_native_before_pending(wl->wlc->hw, sta, e->slot,
-				wl->stream_assoc_generation[e->slot], wl->wlc->hw->txs.runtime->native_enqueue_serial)) {
-				result = -EBUSY;
-				break;
+			if (brcms_txs_continuous_profile(wl->wlc->hw)) {
+				if (!wl->wlc->hw->txs.runtime || e->sta != sta || e->slot >= wl->stream_span ||
+				    &wl->stream_peers[e->slot] != p || wl->wlc->vif != vif ||
+				    e->ps_sleeping || !wl->cont_vif_generation ||
+				    !wl->stream_assoc_generation[e->slot] || p->cont_stop.reserves_lease) {
+					result = -EBUSY;
+					break;
+				}
+				delay = brcms_ba_outstanding(wl, e);
+				if (delay && !brcms_core_native_only(wl->wlc->hw, e->slot,
+								    wl->stream_assoc_generation[e->slot],
+								    wl->cont_vif_generation)) {
+					result = -EBUSY;
+					break;
+				}
 			}
 			if (brcms_pull_pending(wl->wlc, e->slot, 0) ||
-			    brcms_core_report_pending(wl->wlc->hw, e->slot, 0) ||
+			    (!delay && brcms_core_report_pending(wl->wlc->hw, e->slot, 0)) ||
 			    e->quiescing || e->started || e->submitted || e->n_pending || e->n_sleep_retry ||
 			    p->ps.phase || brcms_cont_bank_busy(p) ||
 			    (p->cont_stop.state != BRCMS_CONT_IDLE && p->cont_stop.state != BRCMS_CONT_NOTIFIED) ||
@@ -6059,6 +6194,7 @@ brcms_ops_ampdu_action(struct ieee80211_hw *hw,
 				break;
 			}
 			p->ba_generation++;
+			brcms_pack_begin(p, false);
 			memset(scb->scb_ampdu.ini[tid].txretry, 0, sizeof(scb->scb_ampdu.ini[tid].txretry));
 			if (brcms_txs_continuous_profile(wl->wlc->hw)) {
 				p->sgi40_multi_claim_consumed = false;
@@ -6077,15 +6213,28 @@ brcms_ops_ampdu_action(struct ieee80211_hw *hw,
 				scb->flags |= SCB_IS40;
 			else
 				scb->flags &= ~SCB_IS40;
-			result = IEEE80211_AMPDU_TX_START_IMMEDIATE;
+			e->start.expires = 0;
+			if (delay) {
+				e->start.assoc = wl->stream_assoc_generation[e->slot];
+				e->start.ba = p->ba_generation;
+				e->start.vif = wl->cont_vif_generation;
+				e->start.expires = (jiffies + msecs_to_jiffies(96)) ?: 1;
+				wl->ba_waits++;
+				wiphy_delayed_work_queue(wl->wiphy, &wl->ba_work, 1);
+				result = IEEE80211_AMPDU_TX_START_DELAY_ADDBA;
+			} else {
+				result = IEEE80211_AMPDU_TX_START_IMMEDIATE;
+			}
 			break;
 		case IEEE80211_AMPDU_TX_OPERATIONAL:
-			if (!e->started || e->quiescing || p->cont_stop.state != BRCMS_CONT_IDLE || params->buf_size < 1 ||
+			if (!e->started || e->start.expires || e->quiescing || p->cont_stop.state != BRCMS_CONT_IDLE || params->buf_size < 1 ||
 			    params->buf_size > AMPDU_TX_BA_MAX_WSIZE) {
 				result = -EINVAL;
 				break;
 			}
 			e->buf_size = params->buf_size;
+			brcms_pack_begin(p, params->amsdu && !tid && e->buf_size >= 16 &&
+					 brcms_txs_continuous_profile(wl->wlc->hw));
 			scb->scb_ampdu.max_pdu = BRCMS_EXP_TX16_BATCH;
 			scb->scb_ampdu.release = BRCMS_EXP_TX16_BATCH;
 			brcms_c_ampdu_tx_operational(wl->wlc, scb, tid,
@@ -6284,6 +6433,7 @@ static const struct ieee80211_ops brcms_ops = {
 	.allow_buffered_frames = brcms_ops_allow_buffered_frames,
 	.sta_state = brcms_ops_sta_state,
 	.set_key = brcms_key,
+	.can_aggregate_in_amsdu = brcms_pack_accept,
 	.ampdu_action = brcms_ops_ampdu_action,
 	.rfkill_poll = brcms_ops_rfkill_poll,
 	.flush = brcms_ops_flush,
@@ -6522,6 +6672,7 @@ static struct brcms_info *brcms_attach(struct bcma_device *pdev)
 	spin_lock_init(&wl->isr_lock);
 	INIT_DELAYED_WORK(&wl->stream_watchdog, brcms_exp_tx4_watchdog);
 	INIT_WORK(&wl->stream_drain, brcms_exp_tx16_drain);
+	wiphy_delayed_work_init(&wl->ba_work, brcms_ba_work);
 	wiphy_work_init(&wl->cont_notify, brcms_cont_notify);
 	wl->cont_notify_initialized = true;
 	INIT_WORK(&wl->pull_relay, brcms_pull_relay);
@@ -6580,9 +6731,15 @@ static struct brcms_info *brcms_attach(struct bcma_device *pdev)
 		(experimental_43224_ampdu_stream || experimental_43224_stream_daily) &&
 		(experimental_43224_stream_tid == 0 || experimental_43224_stream_tid == 3) &&
 		wl->experimental_43224_regdb && wl->experimental_ht40_enabled;
+	if (wl->experimental_tx4_enabled && experimental_43224_stream_daily &&
+	    !experimental_43224_stream_tid) {
+		/* Never advertise TX_FRAG_LIST: DMA maps one linear skb. */
+		hw->max_tx_fragments = 2;
+		ieee80211_hw_set(hw, TX_AMSDU);
+	}
 	if (wl->experimental_tx4_enabled) {
 		wl->stream_span = 0;
-		wl->stream_peers = kcalloc(BRCMS_STREAM_PEERS, sizeof(*wl->stream_peers), GFP_KERNEL);
+		wl->stream_peers = kvcalloc(BRCMS_STREAM_PEERS, sizeof(*wl->stream_peers), GFP_KERNEL);
 		if (!wl->stream_peers)
 			goto fail;
 	}

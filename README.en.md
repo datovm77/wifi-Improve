@@ -2,9 +2,24 @@
 
 [简体中文](README.md) · **English**
 
-I modified the Linux `brcmsmac` driver for my Broadcom BCM43224 on Debian. Initially I could only run a 2.4 GHz hotspot, with PC downloads of 35.09–64.88 Mbps. On 5 GHz, **RC1.2.9** delivered **119.49 Mbps under saturated download, or 1.84–3.41× the speeds in the four original runs**.
+I maintain this Debian hotspot driver for the Broadcom BCM43224. **RC1.3.0** updates both `brcmsmac` and Linux `mac80211`. Compared with the previous beta, saturated bidirectional echo P99 fell from **72.44 to 11.22 ms** and average host CPU utilization fell from **29.22% to 24.01%**.
 
-## Stock brcmsmac and RC1.2.9
+## RC1.3.0 measurements
+
+One PC generated LAN traffic on a 5 GHz, 40 MHz hotspot with a second station associated. Each build ran the same four 20-second workloads in both orders with 40 TCP echoes per second. The baseline was RC1.2.9 with the aggregation recovery patch. Rates are delivered payload throughput, summed across both directions for bidirectional and variable load.
+
+| Workload | RC1.2.9 → RC1.3.0 Mbps | Echo P99 ms |
+|---|---:|---:|
+| Saturated download | 118.23 → 155.27 | 39.21 → 9.26 |
+| Saturated bidirectional | 147.71 → 168.48 | 19.04 → 11.22 |
+| Rapid load changes | 122.53 → 136.42 | 21.77 → 34.65 |
+| 30 Mbps upload | 29.98 → 29.97 | 72.24 → 3.97 |
+
+Equal-time throughput rose 17.1%. Host CPU time fell from 68.62 to 62.69 seconds/GB. Average host utilization rose from 22.43% to 24.01% while handling the higher traffic rate. Power was not measured. In 12 additional alternating windows, bidirectional and variable-load P99 reached 12.16 and 16.38 ms respectively. Variable load still had seven echoes above 100 ms and one AP transmit failure. Client sleep remains a source of long delays. The [workload CSV](benchmarks/rc1.3.0.csv) includes intermediate builds and the repeat. A second station joined during the first D run.
+
+The driver tries pairing consecutive queued TCP segments in an A-MSDU and checks service time and retries to decide whether to continue. It shortens fresh batches after congestion or wake and keeps one absolute deadline for a sleeping batch. The first eligible station can use a single hardware RX address. Other stations use software without any client address in the source. Tests used `beacon_int=50` and `dtim_period=2` on the AP, keeping the DTIM interval at 100 TU. PC settings were unchanged.
+
+## Historical comparison of stock brcmsmac and RC1.2.9
 
 The daily RC1.2.9 setup runs Debian kernel `6.12.115+deb13.1-amd64` on 5 GHz channel 36 with 40 MHz bandwidth.
 
@@ -46,6 +61,7 @@ Upload and download are from the client's perspective. Throughput is in Mbps. Th
 | RC1.2.2 → RC1.2.5 | Introduced hybrid CCMP and then added safe reuse of hardware key slots | In the same RC1.2.2 boot, enabling acceleration took saturated upload from 138.4 to 149.7 and download from 136.3 to 152.4. RC1.2.5 showed hardware decryption on every one of 55 consecutive reconnects |
 | RC1.2.8 (2026-12-06) | Selected per-frame or batch checks according to traffic and combined task notifications within each batch | Separate tests: **135.01** upload and **138.05** download. Under simultaneous saturation: **72.50** upload, **102.40** download, echo P99 **9.93 ms** |
 | **RC1.2.9 (2026-12-11)** | Refined bidirectional load detection, reused encryption work within a packet and narrowed the peer-slot scan | Separate runs: **108.70** upload and **119.49** download. Both directions saturated: **56.44** upload and **90.34** download, echo P99 **26.05 ms** |
+| **RC1.3.0** | Packet pairing, radio-wide load estimates and wake recovery | Download **155.27**, combined bidirectional **168.48**, P99 **11.22 ms** |
 
 </details>
 
@@ -82,17 +98,28 @@ curl -fLO https://sources.openwrt.org/broadcom-wl-5.100.138.tar.bz2
 python3 tools/convert_firmware.py broadcom-wl-5.100.138.tar.bz2 out
 ```
 
-## Build RC1.2.9
+## Build RC1.3.0
 
-The source targets BCM43224 on Debian amd64 kernel `6.12.115+deb13.1-amd64`. On a Linux host with matching kernel headers and build tools, run this command from the repository root:
+Place the Debian Linux 6.12.115 original source archive at the repository root. Install matching amd64 headers, Git and build tools. These commands build both modules in a fresh directory.
 
 ```sh
-make -C /lib/modules/6.12.115+deb13.1-amd64/build M="$PWD/driver/brcmsmac" CONFIG_BRCMSMAC=m modules
+set -eu
+src=linux_6.12.115.orig.tar.xz
+echo "eaccd6c987f438de08039859df5507600a31245bb041ca62f2ef3fd30bd2172d  $src" | sha256sum -c -
+mkdir build-rc130
+cp -r driver/brcmsmac driver/include build-rc130/
+tar -xf "$src" -C build-rc130 --strip-components=1 linux-6.12.115/net/mac80211
+git apply --directory=build-rc130 patches/mac80211-6.12.115.patch
+cp build-rc130/brcmsmac/ccmp_ssse3.c build-rc130/brcmsmac/ccmp_ssse3.h build-rc130/net/mac80211/
+(cd build-rc130 && sha256sum -c ../sources.sha256)
+for dir in brcmsmac net/mac80211; do
+    make -C /lib/modules/6.12.115+deb13.1-amd64/build M="$PWD/build-rc130/$dir" CONFIG_BRCMSMAC=m KCFLAGS=-fstack-usage modules
+    name=$(basename "$dir")
+    objcopy --strip-debug "build-rc130/$dir/$name.ko" "build-rc130/$name.ko"
+done
 ```
 
-The output is `driver/brcmsmac/brcmsmac.ko`. At runtime the driver needs the 666.2 firmware pair with the corrected initialization table. It requests both files under `brcm/gateway666/` in the firmware directory. Use the [firmware filenames and SHA-256 digests](firmware.sha256) to check your copies. This repository publishes the driver in source form.
-
-The measurements above used the daily build enrolled for the test PC. In the public source, the six address bytes in `memcpy(wlc->cc.addr, ...)` in [main.c](driver/brcmsmac/main.c) are zero, so no device uses the dedicated hybrid acceleration path by default. To reproduce that path, replace the initializer locally with the six bytes of your test client's address and rebuild. The [tested module parameters](module-options.txt) list the wireless settings of the daily build.
+The runtime modules are in `build-rc130/`. Each subdirectory retains the full debug copy. See the [tested module options](module-options.txt). The patch affects the shared wireless stack on the tested Debian amd64 kernel. Keep the original modules and an independent recovery path. These commands only build the modules.
 
 The [measurements for six workloads (CSV)](benchmarks/rc1.2.9.csv) report upload and download from the client's perspective. Latency is the local echo round-trip time. Wireless CPU seconds/GB is sampled Linux wireless kernel-stack time divided by payload delivered in both directions, where 1 GB is one billion bytes.
 

@@ -2,6 +2,7 @@
 #include <linux/bcma/bcma.h>
 #include <linux/delay.h>
 #include <linux/ktime.h>
+#include <linux/hash.h>
 #include <linux/module.h>
 #include <linux/slab.h>
 #include <net/mac80211.h>
@@ -183,6 +184,31 @@ bool brcms_core_report_skb_owned(const struct brcms_hardware *hw, const struct s
 	return false;
 }
 
+/* A native report does not name a BA generation. Only that class can
+ * survive allocation of the next BA identity, never the actual ADDBA.
+ * All of these reports must retire before we signal driver readiness.
+ */
+bool brcms_core_native_only(const struct brcms_hardware *hw, u16 slot, u32 assoc, u32 vif)
+{
+	const struct brcms_tx_runtime *r = hw->txs.runtime;
+	unsigned int i;
+
+	lockdep_assert_held(&hw->wlc->wl->lock);
+	if (!r || !assoc || !vif || slot >= BRCMS_STREAM_PEERS ||
+	    r->native_queue_unknown || !brcms_core_reports_valid(&r->reports) ||
+	    !brcms_core_rx_valid(r))
+		return false;
+	for (i = 0; i < BRCMS_CORE_TX_REPORT_MAX; i++) {
+		const struct brcms_core_report_entry *e = &r->reports.entries[i];
+
+		if (e->state != BRCMS_REPORT_FREE && e->ref.slot == slot &&
+		    (e->ref.ba_generation || e->ref.assoc_generation != assoc ||
+		     e->ref.vif_generation != vif))
+			return false;
+	}
+	return true;
+}
+
 bool brcms_core_report_pending(const struct brcms_hardware *hw, u16 slot, u32 generation)
 {
 	const struct brcms_tx_runtime *r = hw->txs.runtime;
@@ -202,6 +228,62 @@ bool brcms_core_report_pending(const struct brcms_hardware *hw, u16 slot, u32 ge
 	return false;
 }
 
+/* Index candidates, not the live ledger. This scratch directory cannot
+ * survive an unlock, and no address is dereferenced. Bucket collisions
+ * always take an exact pointer comparison. Index + 1 reserves zero for
+ * the empty chain. A repeated candidate fails at the later occurrence,
+ * so all error paths retain precisely the original credit prefix.
+ */
+struct brcms_candidates {
+	u8 head[64];
+	u8 next[BRCMS_FID_MAX_MEMBERS];
+};
+
+static u32 brcms_aliases(const struct brcms_candidates *index,
+			 struct sk_buff *const *frames, const struct sk_buff *skb)
+{
+	u32 matches = 0;
+	u8 link;
+
+	if (!skb)
+		return 0;
+	link = index->head[hash_ptr(skb, 6)];
+	while (link) {
+		if (frames[link - 1] == skb)
+			matches |= BIT(link - 1);
+		link = index->next[link - 1];
+	}
+	return matches;
+}
+
+static u32 brcms_batch_conflicts(const struct brcms_tx_runtime *r,
+				 struct sk_buff *const *frames, unsigned int count)
+{
+	struct brcms_candidates index = {};
+	const struct brcms_core_reports *q = &r->reports;
+	u32 mask = 0;
+	unsigned int i;
+
+	BUILD_BUG_ON(BRCMS_FID_MAX_MEMBERS > 32);
+	for (i = 0; i < count; i++) {
+		unsigned int bucket = hash_ptr(frames[i], 6);
+
+		if (index.head[bucket] && brcms_aliases(&index, frames, frames[i]))
+			mask |= BIT(i);
+		index.next[i] = index.head[bucket];
+		index.head[bucket] = i + 1;
+	}
+	if (q->used)
+		for (i = 0; i < BRCMS_CORE_TX_REPORT_MAX; i++)
+			mask |= brcms_aliases(&index, frames, q->entries[i].skb);
+	for (i = 0; i < r->rx.queued; i++) {
+		unsigned int n = (r->rx.head + i) % BRCMS_CORE_RX_MAX;
+
+		mask |= brcms_aliases(&index, frames, r->rx.entries[n].skb);
+	}
+	return mask;
+}
+
 /* Credit is not permission to publish. Known CPU cleanup may reserve while
  * the hardware is held/stopped; physical callers must check their own gate. */
 int brcms_core_report_reserve_many(struct brcms_c_info *wlc,
@@ -210,7 +292,8 @@ int brcms_core_report_reserve_many(struct brcms_c_info *wlc,
 {
 	struct brcms_tx_runtime *r = wlc->hw->txs.runtime;
 	unsigned int member;
-	bool empty_batch = false;
+	bool indexed = false;
+	u32 conflicts = 0;
 
 	lockdep_assert_held(&wlc->wl->lock);
 	if (!tokens)
@@ -228,29 +311,22 @@ int brcms_core_report_reserve_many(struct brcms_c_info *wlc,
 		if (!brcms_txs_continuous_profile(wlc->hw) || !r)
 			return -ESHUTDOWN;
 		q = &r->reports;
-		/* Successful members only convert a verified FREE slot to RESERVED.
-		 * Nothing calls out or unlocks between them. Alias and credit checks
-		 * below see every earlier reservation, including on a partial failure.
+		/* Reservation neither calls out nor drops the perimeter. Receive
+		 * scheduling policy cannot affect this proof. Only FREE -> RESERVED
+		 * and cursor/serial updates are possible until the final audit.
 		 */
 		if (r->native_queue_unknown ||
-		    ((!member || !wlc->cc.adaptive || wlc->cc.scalar) &&
+		    ((!member || !wlc->cc.adaptive || (wlc->cc.scalar && !indexed)) &&
 		     (!brcms_core_reports_valid(q) || !brcms_core_rx_valid(r))))
 			return brcms_core_report_fault(wlc, "core report ledger invalid");
 		if (!skb || !brcms_core_report_ref_valid(ref))
 			return -EINVAL;
-		if (!member)
-			empty_batch = count >= 16 && wlc->cc.adaptive && !wlc->cc.scalar &&
-				      !q->used && !r->rx.queued;
-		/* With an audited empty ledger the only possible aliases are the
-		 * successful prefix of this call. No callbacks or unlocks intervene.
-		 */
-		if (empty_batch) {
-			for (i = 0; i < member; i++)
-				if (frames[i] == skb)
-					return brcms_core_report_fault(wlc, "core reservation aliases queued RX/TX");
-		} else if (brcms_core_skb_refs(r, skb)) {
-			return brcms_core_report_fault(wlc, "core reservation aliases queued RX/TX");
+		if (!member && count >= 16 && wlc->cc.adaptive) {
+			conflicts = brcms_batch_conflicts(r, frames, count);
+			indexed = true;
 		}
+		if (indexed ? (conflicts & BIT(member)) : brcms_core_skb_refs(r, skb))
+			return brcms_core_report_fault(wlc, "core reservation aliases queued RX/TX");
 		if (q->used == BRCMS_CORE_TX_REPORT_MAX)
 			return -EAGAIN;
 		for (i = 0; i < BRCMS_CORE_TX_REPORT_MAX; i++) {
@@ -271,7 +347,7 @@ int brcms_core_report_reserve_many(struct brcms_c_info *wlc,
 		q->cursor = (index + 1) % BRCMS_CORE_TX_REPORT_MAX;
 		*token = (struct brcms_core_report_token){.serial = q->serial, .index = index};
 	}
-	if (empty_batch && (!brcms_core_reports_valid(&r->reports) || !brcms_core_rx_valid(r)))
+	if (indexed && (!brcms_core_reports_valid(&r->reports) || !brcms_core_rx_valid(r)))
 		return brcms_core_report_fault(wlc, "core report ledger invalid");
 	return 0;
 }
@@ -341,7 +417,7 @@ bool brcms_core_group_finished(const struct brcms_hardware *hw,
 {
 	const struct brcms_tx_runtime *r = hw->txs.runtime;
 	unsigned int i;
-	bool batch = hw->wlc->cc.adaptive && !hw->wlc->cc.scalar;
+	bool batch = hw->wlc->cc.adaptive;
 	u32 all;
 
 	lockdep_assert_held(&hw->wlc->wl->lock);

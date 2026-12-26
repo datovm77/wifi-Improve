@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: ISC */
 #include <linux/errno.h>
+#include <linux/bitops.h>
 #include <linux/string.h>
 #include "main.h"
 #include "mac80211_if.h"
@@ -48,10 +49,31 @@ brcms_cont_lookup(struct brcms_c_info *wlc, const struct brcms_cont_ref *ref,
 bool brcms_cont_bank_busy(const struct brcms_exp_peer *peer)
 {
 	unsigned int i;
-	for (i = 0; i < BRCMS_CONT_MEMBERS; i++)
-		if (peer->cont_bank.members[i].format != BRCMS_CONT_EMPTY)
+
+	/* A zero hint is never sufficient to recycle an identity. Check
+	 * every member at the less frequent allocation/STOP boundary.
+	 */
+	if (peer->cont_bank.retiring)
+		return true;
+	for (i = 0; i < BRCMS_CONT_MEMBERS; i++) {
+		const struct brcms_cont_member *m = &peer->cont_bank.members[i];
+
+		if (m->format != BRCMS_CONT_EMPTY || m->skb || m->posted ||
+		    m->cpu_pending || m->report_pending || m->terminal || m->ever_posted)
 			return true;
+	}
 	return false;
+}
+
+static void brcms_cont_terminal(struct brcms_exp_peer *p,
+				struct brcms_cont_member *m)
+{
+	/* A raw-drain ref names the software ring ordinal. Its bank
+	 * member is always zero, so index the actual member instead.
+	 */
+	BUILD_BUG_ON(BRCMS_CONT_MEMBERS != 32);
+	m->terminal = true;
+	p->cont_bank.retiring |= BIT(m - p->cont_bank.members);
 }
 
 /* Exact stopped descriptor receipt; neither an ACK nor a normal TX status.
@@ -71,7 +93,7 @@ bool brcms_cont_stopped_member(struct brcms_c_info *wlc,
 		return false;
 	if (commit) {
 		m->posted = false;
-		m->terminal = true;
+		brcms_cont_terminal(&wlc->wl->stream_peers[ref->slot], m);
 		if (aggregate) {
 			e->orphan_dma_pending--;
 			e->orphan_dma_terminal++;
@@ -82,13 +104,21 @@ bool brcms_cont_stopped_member(struct brcms_c_info *wlc,
 
 void brcms_cont_reap_bank(struct brcms_c_info *wlc, struct brcms_exp_peer *peer)
 {
-	unsigned int i;
-	if (wlc->hw->txs.in_batch || brcms_txs_halted(wlc->hw))
+	struct brcms_cont_bank *b = &peer->cont_bank;
+	u32 todo = b->retiring;
+
+	lockdep_assert_held(&wlc->wl->lock);
+	if (!todo || wlc->hw->txs.in_batch || brcms_txs_halted(wlc->hw))
 		return;
-	for (i = 0; i < BRCMS_CONT_MEMBERS; i++) {
-		struct brcms_cont_member *m = &peer->cont_bank.members[i];
-		if (m->terminal && !m->posted && !m->report_pending && !m->cpu_pending)
-			memset(m, 0, sizeof(*m));
+	while (todo) {
+		unsigned int i = __ffs(todo);
+		struct brcms_cont_member *m = &b->members[i];
+
+		todo &= todo - 1;
+		if (!m->terminal || m->posted || m->report_pending || m->cpu_pending)
+			continue;
+		memset(m, 0, sizeof(*m));
+		b->retiring &= ~BIT(i);
 	}
 }
 
@@ -122,7 +152,10 @@ int brcms_cont_bank_begin(struct brcms_c_info *wlc, struct brcms_exp_peer *p)
 	    !p->tx.cookie || !p->tx.owner_generation || !p->ba_generation ||
 	    brcms_cont_bank_busy(p))
 		return brcms_cont_fault(wlc, "CONT bank reused before retirement");
-	memset(&p->cont_bank, 0, sizeof(p->cont_bank));
+	/* All members were zeroed by reap, rollback or initial allocation.
+	 * Do not rewrite the entire retry template bank on every new batch.
+	 */
+	memset(&p->cont_bank, 0, offsetof(struct brcms_cont_bank, members));
 	p->cont_bank.assoc_generation = p->tx.owner_generation;
 	p->cont_bank.ba_generation = p->ba_generation;
 	p->cont_bank.batch_cookie = p->tx.cookie;
@@ -311,7 +344,10 @@ void brcms_cont_note_terminal(struct brcms_c_info *wlc,
 {
 	struct brcms_cont_member *m;
 	unsigned int member = (sequence - e->batch_ssn) & 4095;
-	if (member >= BRCMS_CONT_MEMBERS || !wlc->wl->stream_peers)
+
+	lockdep_assert_held(&wlc->wl->lock);
+	if (member >= BRCMS_CONT_MEMBERS || !wlc->wl->stream_peers ||
+	    e->slot >= BRCMS_STREAM_PEERS || e != &wlc->wl->stream_peers[e->slot].tx)
 		return;
 	m = &wlc->wl->stream_peers[e->slot].cont_bank.members[member];
 	if (m->format != BRCMS_CONT_EMPTY) {
@@ -319,7 +355,7 @@ void brcms_cont_note_terminal(struct brcms_c_info *wlc,
 		 * bypassing AMPDU's normal retry-slot retirement. The validated
 		 * owner reaches here before its report consumes the skb. */
 		brcms_ampdu_retry_clear(&wlc->wl->stream_peers[e->slot].scb, e->tid, sequence);
-		m->terminal = true;
+		brcms_cont_terminal(&wlc->wl->stream_peers[e->slot], m);
 	}
 }
 
@@ -407,7 +443,8 @@ bool brcms_cont_single_complete(struct brcms_c_info *wlc,
 		else
 			e->failed++;
 	}
-	m->terminal = true; /* quiescing teardown deliberately skips tx accounting */
+	/* Quiescing teardown deliberately skips tx accounting. */
+	brcms_cont_terminal(&wlc->wl->stream_peers[ref->slot], m);
 	return true;
 }
 
@@ -469,7 +506,7 @@ int brcms_cont_take_raw(struct brcms_c_info *wlc, struct brcms_exp_peer *p,
 	    skb->priority != p->tx.tid || ieee80211_get_tid(h) != p->tx.tid ||
 	    (*ieee80211_get_qos_ctl(h) & IEEE80211_QOS_CTL_ACK_POLICY_MASK))
 		return -EINVAL;
-	memset(b, 0, sizeof(*b));
+	memset(b, 0, offsetof(struct brcms_cont_bank, members));
 	b->assoc_generation = ref->assoc_generation;
 	b->ba_generation = ref->ba_generation;
 	b->origin = BRCMS_CONT_RAW_DRAIN;
@@ -493,7 +530,7 @@ void brcms_cont_drop_cpu(struct brcms_c_info *wlc, struct brcms_exp_peer *p)
 		if (m->format == BRCMS_CONT_PREPARED || m->format == BRCMS_CONT_SINGLE_READY)
 			skb_pull(skb, D11_TXH_LEN + D11_PHY_HDR_LEN);
 		m->cpu_pending = false;
-		m->terminal = true;
+		brcms_cont_terminal(p, m);
 		ieee80211_free_txskb(wlc->pub->ieee_hw, skb);
 	}
 }
@@ -538,7 +575,7 @@ static int brcms_cont_fail_cpu_prepare(struct brcms_c_info *wlc,
 		e->terminal_total++;
 		e->failed++;
 	}
-	m->terminal = true;
+	brcms_cont_terminal(&wlc->wl->stream_peers[ref->slot], m);
 	return 0;
 }
 int brcms_cont_fail_cpu(struct brcms_c_info *wlc,
